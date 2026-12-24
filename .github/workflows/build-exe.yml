@@ -22,8 +22,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: PyInstaller installieren
-        run: python -m pip install -r requirements-build.txt
+      - name: Pakete installieren
+        run: python -m pip install -r requirements.txt -r requirements-build.txt
 
       - name: Version lesen
         shell: bash
@@ -37,12 +37,12 @@ jobs:
 
       - name: EXE bauen
         run: >
-          pyinstaller --noconfirm --onefile --console --uac-admin
+          pyinstaller --noconfirm --onefile --console
           --name ${{ env.APP_NAME }} --icon icon.ico
           --add-data "web;web"
           app.py
 
-      - name: Gebaute EXE pruefen (Weboberflaeche)
+      - name: Gebaute EXE pruefen (Weboberflaeche und echter Dateizugriff)
         run: dist/${{ env.APP_NAME }}.exe --selbsttest
 
       - name: Paket zusammenstellen
@@ -58,10 +58,6 @@ jobs:
         with:
           name: ${{ env.PKG }}
           path: ${{ env.PKG }}.zip
-
-      # Echter Test mit Konten und SMB-Freigabe auf dem Build-Server.
-      - name: Windows-Test (Benutzer, Freigabe, Rechte)
-        run: dist/${{ env.APP_NAME }}.exe --windows-test
 
       - name: Release anlegen (nur bei Tag v…)
         if: startsWith(github.ref, 'refs/tags/v')

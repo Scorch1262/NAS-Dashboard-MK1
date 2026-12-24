@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -6,87 +7,88 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from nas.demo import Demo
+import app
 from nas.fehler import NasFehler
-from nas.kern import Nas, liegt_in
+from nas.kern import Nas
+from nas.system import Nachbildung
 from nas.web import Server
 
-DATEN = "5E6F7081"
+DATEN, SYSTEM = "5E6F7081", "1A2B3C4D"
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 
-class Kern(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.system = Demo()
-        self.nas = Nas(self.system, self.temp.name, "D:\\Tools\\NAS")
-        self.nas.benutzer_neu("anna", "kennwort123")
-
-    def neu(self, name, ordner, rechte=None, platte=DATEN):
-        self.nas.freigabe_speichern(name, platte, ordner, rechte or {}, neu=True)
-
-    def test_namen_und_kennwoerter(self):
-        for name in ("", "a b", "x" * 21, "a\\b", "punkt."):
-            with self.assertRaises(NasFehler):
-                self.nas.benutzer_neu(name, "kennwort123")
-        with self.assertRaises(NasFehler):
-            self.nas.benutzer_neu("ben", "kurz")
-        for name in ("a/b", "IPC$", "", "con"):
-            with self.assertRaises(NasFehler):
-                self.neu(name, "x")
-
-    def test_verbotene_ordner(self):
-        for ordner in ("..\\x", "a\\..\\b", "C:\\Windows", "Tools", "Tools\\NAS\\daten", "", "$RECYCLE.BIN"):
-            with self.assertRaises(NasFehler, msg=ordner):
-                self.neu("T", ordner)
-        for ordner in ("", "Windows", "NASX"):
-            with self.assertRaises(NasFehler, msg=ordner):
-                self.neu("T", ordner, platte="1A2B3C4D")
-        self.neu("T", "NAS\\ok", platte="1A2B3C4D")
-
-    def test_keine_ueberschneidung(self):
-        self.neu("A", "Daten\\Eins")
-        for ordner in ("Daten", "daten\\eins\\unter"):
-            with self.assertRaises(NasFehler):
-                self.neu("B", ordner)
-        self.neu("C", "Daten\\Einszwei")
-        self.assertFalse(liegt_in("D:\\abc", "D:\\ab"))
-
-    def test_nur_bekannte_benutzer_und_rechte(self):
-        self.neu("A", "a", {"anna": "lesen", "fremd": "schreiben"})
-        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
-        self.nas.benutzer_weg("anna")
-        self.assertEqual(self.nas.konfig["freigaben"]["A"]["rechte"], {})
-
-    def test_laufwerk_wechselt_oder_fehlt(self):
-        self.neu("A", "a", {"anna": "schreiben"})
-        platte = self.system.platten[1]
-        platte["wurzel"] = "G:\\"
-        self.nas.abgleich()
-        self.assertEqual(self.system.freigaben["A"]["pfad"], "G:\\a")
-        self.system.platten.remove(platte)
-        self.nas.abgleich()
-        self.assertNotIn("A", self.system.freigaben)
-        self.assertEqual(self.nas.uebersicht()["freigaben"][0]["zustand"], "laufwerk_fehlt")
-        self.system.platten.append(platte)
-        self.nas.abgleich()
-        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "schreiben"})
-
-    def test_speichern_und_laden(self):
-        self.neu("A", "a")
-        self.nas.admin_setzen("verwaltung1")
-        roh = (Path(self.temp.name) / "config.json").read_text(encoding="utf-8")
-        self.assertNotIn("verwaltung1", roh)
-        self.assertNotIn("kennwort123", roh)
-        self.assertIn("A", Nas(self.system, self.temp.name, "x").konfig["freigaben"])
-
-
-class Web(unittest.TestCase):
+class Basis(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.server = Server(("127.0.0.1", 0), Nas(Demo(), temp.name, "x:\\y"), WEB)
+        self.temp = temp.name
+        self.system = Nachbildung(temp.name)
+        self.nas = Nas(self.system, temp.name, os.path.join(temp.name, "programm"))
+
+
+class Kern(Basis):
+    def neu(self, name, ordner, rechte=None, platte=DATEN):
+        self.nas.freigabe_speichern(name, platte, ordner, rechte or {}, neu=True)
+
+    def test_keine_ganzen_laufwerke_und_systemordner(self):
+        for platte, ordner in ((DATEN, ""), (DATEN, "/"), (DATEN, "\\"), (DATEN, "a/../.."),
+                               (DATEN, "$RECYCLE.BIN"), (SYSTEM, "Windows"), (SYSTEM, "Users"),
+                               (SYSTEM, "Users/x"), (SYSTEM, "Users/x/AppData/y")):
+            with self.assertRaises(NasFehler, msg=ordner):
+                self.neu("T", ordner, platte=platte)
+        self.neu("T", "Users/x/Bilder", platte=SYSTEM)
+
+    def test_verknuepfung_auf_laufwerk_wird_abgelehnt(self):
+        wurzel = self.system.platten[1]["wurzel"]
+        try:
+            os.symlink(wurzel, os.path.join(wurzel, "alles"), target_is_directory=True)
+        except OSError:
+            self.skipTest("Verknuepfungen hier nicht moeglich")
+        with self.assertRaises(NasFehler):
+            self.neu("T", "alles")
+
+    def test_keine_ueberschneidung(self):
+        self.neu("A", "Daten/Eins")
+        for ordner in ("Daten", "daten/eins/unter"):
+            with self.assertRaises(NasFehler):
+                self.neu("B", ordner)
+        self.neu("C", "Daten/Einszwei")
+
+    def test_eigene_benutzer(self):
+        self.nas.benutzer_neu("anna", "kennwort123")
+        for name, kennwort in (("Anna", "kennwort123"), ("a b", "kennwort123"),
+                               ("ben", "kurz"), ("ben", "kennwörter1")):
+            with self.assertRaises(NasFehler):
+                self.nas.benutzer_neu(name, kennwort)
+        self.neu("A", "a", {"anna": "lesen", "fremd": "schreiben"})
+        self.assertEqual(self.nas.recht("anna", "A"), "lesen")
+        self.nas.benutzer_aktiv("anna", False)
+        self.assertIsNone(self.nas.recht("anna", "A"))
+        self.nas.benutzer_weg("anna")
+        self.assertEqual(self.nas.konfig["freigaben"]["A"]["rechte"], {})
+
+    def test_laufwerk_abgezogen(self):
+        self.neu("A", "a")
+        platte = self.system.platten.pop(1)
+        self.nas.abgleich()
+        self.assertNotIn("A", self.nas.aktiv)
+        self.system.platten.append(platte)
+        self.nas.abgleich()
+        self.assertIn("A", self.nas.aktiv)
+
+    def test_uebernahme_aus_version_1(self):
+        Path(self.temp, "config.json").write_text(json.dumps({"admin": "x:y", "freigaben": {
+            "Ganz": {"laufwerk": DATEN, "ordner": "", "rechte": {"a": "lesen"}},
+            "Ordner": {"laufwerk": DATEN, "ordner": "NAS\\x", "rechte": {"a": "lesen"}}}}), encoding="utf-8")
+        nas = Nas(self.system, self.temp, os.path.join(self.temp, "programm"))
+        self.assertEqual(list(nas.konfig["freigaben"]), ["Ordner"])
+        self.assertEqual(nas.konfig["freigaben"]["Ordner"]["ordner"], "NAS/x")
+
+
+class Web(Basis):
+    def setUp(self):
+        super().setUp()
+        self.server = Server(("127.0.0.1", 0), self.nas, WEB)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -107,21 +109,26 @@ class Web(unittest.TestCase):
             return e.code
 
     def test_zugriffsschutz(self):
-        self.assertEqual(self.ruf("/api/daten"), 401)
-        self.assertEqual(self.ruf("/api/benutzer/neu", {"name": "x", "kennwort": "kennwort123"}), 401)
+        for pfad in ("/api/daten", f"/api/ordner?laufwerk={DATEN}"):
+            self.assertEqual(self.ruf(pfad), 401)
         self.assertEqual(self.ruf("/api/einrichten", {"kennwort": "verwaltung1"}, kopf=False), 403)
         self.assertEqual(self.ruf("/api/einrichten", {"kennwort": "verwaltung1"}), 200)
         self.assertEqual(self.ruf("/api/daten"), 200)
+        self.assertEqual(self.ruf(f"/api/ordner?laufwerk={DATEN}&pfad=.."), 400)
         self.assertEqual(self.ruf("/api/einrichten", {"kennwort": "uebernahme1"}), 403)
         self.assertEqual(self.ruf("/api/abmelden", {}), 200)
         self.assertEqual(self.ruf("/api/daten"), 401)
-        self.assertEqual(self.ruf("/../app.py"), 404)
 
     def test_sperre_nach_fehlversuchen(self):
-        self.server.nas.admin_setzen("verwaltung1")
+        self.nas.admin_setzen("verwaltung1")
         for _ in range(5):
             self.assertEqual(self.ruf("/api/anmelden", {"kennwort": "falsch"}), 403)
         self.assertEqual(self.ruf("/api/anmelden", {"kennwort": "verwaltung1"}), 429)
+
+
+class Dateien(unittest.TestCase):
+    def test_dateizugriff_und_rechte(self):
+        self.assertEqual(app.selbsttest(), 0)
 
 
 if __name__ == "__main__":

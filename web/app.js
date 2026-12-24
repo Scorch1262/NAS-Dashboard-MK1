@@ -98,7 +98,7 @@ function zeichneLaufwerke() {
     svg.append(r);
     const meine = daten.freigaben.filter(f => f.laufwerk === p.id).map(f => f.name);
     return el("div", {class: "panel"},
-      el("div", {class: "kopf"}, el("h2", {}, p.wurzel.slice(0, 2) + " " + p.name),
+      el("div", {class: "kopf"}, el("h2", {}, p.kurz + " " + p.name),
         el("span", {class: "badge " + (meine.length ? "ok" : "")}, meine.length + (meine.length === 1 ? " Freigabe" : " Freigaben"))),
       el("div", {class: "gross"}, groesse(p.frei) + " frei"),
       el("div", {class: "balken"}, svg),
@@ -108,25 +108,22 @@ function zeichneLaufwerke() {
   }));
   $("sitzungen").replaceChildren(...(daten.sitzungen.length
     ? [el("table", {class: "tbl"}, ...daten.sitzungen.map(s => el("tr", {},
-        el("td", {}, s.benutzer), el("td", {}, s.rechner), el("td", {class: "w"}, s.dateien + " offen"))))]
-    : [el("div", {class: "leer"}, "Gerade ist niemand verbunden.")]));
+        el("td", {}, s.benutzer), el("td", {}, s.rechner), el("td", {class: "w"}, "vor " + s.vor + " s"))))]
+    : [el("div", {class: "leer"}, "In den letzten 5 Minuten kein Zugriff.")]));
 }
 
 function zeichneFreigaben() {
   $("freigabeliste").replaceChildren(...daten.freigaben.map(f => {
     const tabelle = el("table", {class: "rechte"});
     rechteTabelle(tabelle, f.rechte);
-    const [art, text] = {aktiv: ["ok", "Aktiv"], laufwerk_fehlt: ["warn", "Laufwerk fehlt"], fehler: ["err", "Nicht aktiv"]}[f.zustand];
-    const fehlt = f.zustand === "laufwerk_fehlt";
+    const url = "http://" + daten.ip + ":" + daten.dav_port + "/" + encodeURIComponent(f.name);
     return el("div", {class: "panel"},
-      el("div", {class: "kopf"}, el("h2", {}, f.name), el("span", {class: "badge " + art}, text)),
-      el("div", {class: "klein"}, "Ordner: " + f.pfad),
-      el("div", {class: "pfad"}, "\\\\" + daten.rechner + "\\" + f.name),
-      el("div", {class: "pfad"}, "smb://" + daten.ip + "/" + encodeURIComponent(f.name)),
-      f.meldung ? el("div", {class: "msg err"}, f.meldung) : null,
+      el("div", {class: "kopf"}, el("h2", {}, f.name), el("span", {class: "badge " + (f.aktiv ? "ok" : "warn")}, f.aktiv ? "Aktiv" : f.meldung || "Nicht aktiv")),
+      el("div", {class: "klein"}, "Ordner: " + f.anzeige),
+      el("div", {class: "pfad"}, url),
       tabelle,
       el("div", {class: "acts"},
-        el("button", {class: "btn pri", disabled: fehlt, onclick: () => tun("api/freigabe/rechte",
+        el("button", {class: "btn pri", onclick: () => tun("api/freigabe/rechte",
           {name: f.name, laufwerk: f.laufwerk, ordner: f.ordner, rechte: rechteLesen(tabelle)}, "Rechte gespeichert.")}, "Rechte speichern"),
         el("button", {class: "btn dng", onclick: () => confirm("Freigabe „" + f.name + "“ entfernen? Die Dateien bleiben erhalten.")
           && tun("api/freigabe/weg", {name: f.name}, "Freigabe entfernt.")}, "Entfernen")));
@@ -151,9 +148,6 @@ function zeichneBenutzer() {
 /* auchFormulare=false (Zeitgeber): offene Eingaben nicht überschreiben */
 async function laden(auchFormulare) {
   daten = await api("api/daten");
-  const offen = daten.netze.filter(n => n.art === "Public").map(n => n.name);
-  $("banner").hidden = !offen.length;
-  $("banner").textContent = "Das Netzwerk „" + offen.join(", ") + "“ ist als öffentlich eingestuft. Damit andere Geräte zugreifen können, in den Windows-Netzwerkeinstellungen auf „Privat“ stellen (nur im eigenen Netz).";
   $("uhr").textContent = daten.rechner + " · " + daten.ip;
   zeichneLaufwerke();
   if (!auchFormulare) return;
@@ -162,7 +156,7 @@ async function laden(auchFormulare) {
   $("autostart").checked = daten.autostart;
   const wahl = $("n-laufwerk").value;
   $("n-laufwerk").replaceChildren(...daten.laufwerke.map(p =>
-    el("option", {value: p.id}, p.wurzel.slice(0, 2) + " " + p.name + (p.system ? " (nur \\NAS\\…)" : ""))));
+    el("option", {value: p.id}, p.kurz + " " + p.name)));
   const vorgabe = daten.laufwerke.find(p => p.id === wahl) || daten.laufwerke.find(p => !p.system) || daten.laufwerke[0];
   if (vorgabe) $("n-laufwerk").value = vorgabe.id;
   rechteTabelle($("n-rechte"), rechteLesen($("n-rechte")));
@@ -179,11 +173,24 @@ $("f-anmelden").addEventListener("submit", async e => {
     await start();
   } catch (f) { melden(f.message, "err"); }
 });
+async function baum(pfad) {
+  try {
+    const d = await api("api/ordner?laufwerk=" + encodeURIComponent($("n-laufwerk").value) + "&pfad=" + encodeURIComponent(pfad));
+    $("n-ordner").value = d.pfad;
+    const zurueck = d.pfad ? el("button", {type: "button", class: "btn", onclick: () => baum(d.pfad.split("/").slice(0, -1).join("/"))}, "↑ Zurück") : null;
+    $("n-baum").replaceChildren(...[zurueck, ...d.ordner.map(n => el("button", {type: "button", class: "btn",
+      onclick: () => baum((d.pfad ? d.pfad + "/" : "") + n)}, "📁 " + n))].filter(Boolean));
+    if (!d.ordner.length) $("n-baum").append(el("span", {class: "leer"}, "Keine Unterordner"));
+    $("n-baum").hidden = false;
+  } catch (f) { melden(f.message, "err"); }
+}
+$("n-suchen").addEventListener("click", () => baum(""));
+$("n-laufwerk").addEventListener("change", () => { $("n-ordner").value = ""; $("n-baum").hidden = true; });
 $("f-freigabe").addEventListener("submit", async e => {
   e.preventDefault();
   const ok = await tun("api/freigabe/neu", {name: $("n-name").value, laufwerk: $("n-laufwerk").value,
     ordner: $("n-ordner").value, rechte: rechteLesen($("n-rechte"))}, "Freigabe angelegt.");
-  if (ok) { e.target.reset(); $("n-laufwerk").value = ""; await laden(true); }
+  if (ok) { e.target.reset(); $("n-laufwerk").value = ""; $("n-baum").hidden = true; await laden(true); }
 });
 $("f-benutzer").addEventListener("submit", async e => {
   e.preventDefault();
@@ -194,7 +201,6 @@ $("f-admin").addEventListener("submit", async e => {
   if (await tun("api/admin", {alt: $("p-alt").value, neu: $("p-neu").value}, "Kennwort geändert.")) e.target.reset();
 });
 $("abmelden").addEventListener("click", async () => { await api("api/abmelden", {}); melden(""); start(); });
-$("netz").addEventListener("click", () => tun("api/netzwerk", {}, "Netzwerkzugriff eingerichtet."));
 $("autostart").addEventListener("change", e => tun("api/autostart", {an: e.target.checked}, "Autostart gespeichert.")
   .then(ok => { if (!ok) e.target.checked = !e.target.checked; }));
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {

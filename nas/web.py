@@ -9,6 +9,7 @@ import time
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, APP_VERSION
 from .fehler import NasFehler
@@ -36,8 +37,9 @@ class Server(ThreadingHTTPServer):
     # Unter Windows wuerde SO_REUSEADDR einen belegten Port still mitbenutzen.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, adresse, nas, web_ordner):
+    def __init__(self, adresse, nas, web_ordner, dav_port=8121):
         self.nas, self.web = nas, Path(web_ordner)
+        self.dav_port = dav_port
         self.sitzungen, self.fehlversuche = {}, {}
         self.sperre = threading.Lock()
         super().__init__(adresse, Handler)
@@ -102,12 +104,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.antwort(401, {"fehler": "Bitte anmelden."})
             try:
                 daten = nas.uebersicht()
-                daten.update(rechner=getattr(nas.system, "rechner", None) or socket.gethostname(),
-                             ip=getattr(nas.system, "ip", None) or lan_ip(),
-                             autostart=nas.system.autostart())
+                demo = nas.system.demo
+                daten.update(rechner="NAS-PC" if demo else socket.gethostname(),
+                             ip="192.168.200.10" if demo else lan_ip(),
+                             dav_port=self.server.dav_port, autostart=nas.system.autostart())
                 return self.antwort(200, daten)
             except (NasFehler, OSError) as exc:
                 return self.antwort(500, {"fehler": str(exc)})
+        if pfad == "/api/ordner":
+            if not self.angemeldet():
+                return self.antwort(401, {"fehler": "Bitte anmelden."})
+            q = parse_qs(urlsplit(self.path).query)
+            try:
+                return self.antwort(200, nas.unterordner(q.get("laufwerk", [""])[0], q.get("pfad", [""])[0]))
+            except (NasFehler, OSError) as exc:
+                return self.antwort(400, {"fehler": str(exc)})
         self.antwort(404, {"fehler": "Nicht gefunden."})
 
     def do_POST(self):
@@ -172,7 +183,6 @@ class Handler(BaseHTTPRequestHandler):
             "/api/freigabe/rechte": lambda: nas.freigabe_speichern(
                 d["name"], d["laufwerk"], d["ordner"], d["rechte"]),
             "/api/freigabe/weg": lambda: nas.freigabe_weg(d["name"]),
-            "/api/netzwerk": lambda: nas.system.netzwerk(server.server_address[1]),
             "/api/autostart": lambda: nas.system.autostart(bool(d["an"])),
         }
         if pfad not in aktionen:

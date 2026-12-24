@@ -23,7 +23,6 @@
   <div class="uhr" id="uhr"></div>
 </header>
 <main>
-  <div class="banner" id="banner" hidden></div>
   <p class="msg" id="meldung" role="status"></p>
 
   <section id="anmeldung" class="anmeldung" hidden>
@@ -45,12 +44,14 @@
 
   <section id="freigaben" hidden>
     <form class="panel" id="f-freigabe">
-      <h2>Neue Freigabe</h2>
+      <h2>Neue Ordner-Freigabe</h2>
       <div class="f">
         <label>Name<input id="n-name" maxlength="40" required placeholder="z. B. Familie"></label>
         <label>Laufwerk<select id="n-laufwerk"></select></label>
-        <label>Ordner auf dem Laufwerk<input id="n-ordner" placeholder="leer = ganzes Laufwerk"></label>
+        <label>Ordner<input id="n-ordner" required placeholder="wählen oder neuen Namen eintippen"></label>
       </div>
+      <div class="acts"><button type="button" class="btn" id="n-suchen">Ordner auswählen</button></div>
+      <div id="n-baum" class="baum" hidden></div>
       <table class="rechte" id="n-rechte"></table>
       <div class="acts"><button class="btn pri">Freigabe anlegen</button></div>
     </form>
@@ -72,13 +73,12 @@
   <section id="einstellungen" hidden>
     <div class="panel">
       <h2>Netzwerk</h2>
-      <p class="steps">Aktiviert den Windows-Dateiserver und die Netzwerkerkennung und öffnet die Firewall für die Dateifreigabe und diese Webseite, nur in <b>privaten Netzen</b> und Domänen.</p>
-      <div class="acts"><button class="btn pri" id="netz">Netzwerkzugriff einrichten</button></div>
+      <p class="steps">Beim ersten Start fragt die Windows-Firewall nach. Dort den Zugriff für <b>private Netzwerke</b> zulassen.</p>
     </div>
     <div class="panel">
       <h2>Autostart</h2>
-      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden mit Adminrechten starten</label>
-      <p class="hinweis">Die Freigaben bleiben auch ohne laufendes Programm bestehen. Das Programm wird für diese Webseite und zum Erkennen umgesteckter Laufwerke gebraucht. Lege die exe vorher in einen Ordner unter <b>C:\Program Files</b>.</p>
+      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden starten</label>
+      <p class="hinweis">Das NAS ist nur erreichbar, solange das Programm läuft.</p>
     </div>
     <form class="panel" id="f-admin">
       <h2>Verwaltungskennwort ändern</h2>
