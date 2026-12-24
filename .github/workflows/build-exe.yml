@@ -1,0 +1,71 @@
+name: Windows-EXE bauen
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: NAS-Dashboard-MK1
+  PYTHONUTF8: "1"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: PyInstaller installieren
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Version lesen
+        shell: bash
+        run: |
+          VERSION=$(python -c "from nas import APP_VERSION; print(APP_VERSION)")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "PKG=$APP_NAME-v$VERSION-windows" >> "$GITHUB_ENV"
+
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+
+      - name: EXE bauen
+        run: >
+          pyinstaller --noconfirm --onefile --console --uac-admin
+          --name ${{ env.APP_NAME }} --icon icon.ico
+          --add-data "web;web"
+          app.py
+
+      - name: Gebaute EXE pruefen (Weboberflaeche)
+        run: dist/${{ env.APP_NAME }}.exe --selbsttest
+
+      - name: Paket zusammenstellen
+        shell: bash
+        run: |
+          mkdir -p "out/$PKG/daten"
+          cp "dist/$APP_NAME.exe" README.md CHANGELOG.md "out/$PKG/"
+          cp -r docs "out/$PKG/docs"
+          printf 'Hier speichert das Programm seine Einstellungen.\r\n' > "out/$PKG/daten/LIESMICH.txt"
+          cd out && 7z a "../$PKG.zip" "$PKG" > /dev/null
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.PKG }}
+          path: ${{ env.PKG }}.zip
+
+      # Echter Test mit Konten und SMB-Freigabe auf dem Build-Server.
+      - name: Windows-Test (Benutzer, Freigabe, Rechte)
+        run: dist/${{ env.APP_NAME }}.exe --windows-test
+
+      - name: Release anlegen (nur bei Tag v…)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ env.PKG }}.zip
+          generate_release_notes: true

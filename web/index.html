@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0e11">
+<title>NAS-Dashboard-MK1</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="logo"><i></i></div>
+    <div><h1>NAS-Dashboard</h1><div class="sub" id="version">MK1</div></div>
+  </div>
+  <nav id="nav" hidden>
+    <button data-tab="uebersicht" class="on">Übersicht</button>
+    <button data-tab="freigaben">Freigaben</button>
+    <button data-tab="benutzer">Benutzer</button>
+    <button data-tab="einstellungen">Einstellungen</button>
+  </nav>
+  <div class="uhr" id="uhr"></div>
+</header>
+<main>
+  <div class="banner" id="banner" hidden></div>
+  <p class="msg" id="meldung" role="status"></p>
+
+  <section id="anmeldung" class="anmeldung" hidden>
+    <form class="panel" id="f-anmelden">
+      <h2 id="a-titel">Anmelden</h2>
+      <p class="steps" id="a-text"></p>
+      <div class="f">
+        <label>Verwaltungskennwort<input type="password" id="a-kennwort" autocomplete="current-password" required></label>
+        <label id="a-zwei" hidden>Kennwort wiederholen<input type="password" id="a-kennwort2" autocomplete="new-password"></label>
+      </div>
+      <div class="acts"><button class="btn pri" id="a-knopf">Anmelden</button></div>
+    </form>
+  </section>
+
+  <section id="uebersicht" hidden>
+    <div id="laufwerke" class="karten"></div>
+    <div class="panel"><h2>Verbundene Geräte</h2><div id="sitzungen"></div></div>
+  </section>
+
+  <section id="freigaben" hidden>
+    <form class="panel" id="f-freigabe">
+      <h2>Neue Freigabe</h2>
+      <div class="f">
+        <label>Name<input id="n-name" maxlength="40" required placeholder="z. B. Familie"></label>
+        <label>Laufwerk<select id="n-laufwerk"></select></label>
+        <label>Ordner auf dem Laufwerk<input id="n-ordner" placeholder="leer = ganzes Laufwerk"></label>
+      </div>
+      <table class="rechte" id="n-rechte"></table>
+      <div class="acts"><button class="btn pri">Freigabe anlegen</button></div>
+    </form>
+    <div id="freigabeliste" class="karten"></div>
+  </section>
+
+  <section id="benutzer" hidden>
+    <form class="panel" id="f-benutzer">
+      <h2>Neuer Benutzer</h2>
+      <div class="f">
+        <label>Benutzername<input id="b-name" maxlength="20" required autocomplete="off"></label>
+        <label>Kennwort (mind. 8 Zeichen)<input type="password" id="b-kennwort" minlength="8" required autocomplete="new-password"></label>
+      </div>
+      <div class="acts"><button class="btn pri">Benutzer anlegen</button></div>
+    </form>
+    <div id="benutzerliste" class="karten"></div>
+  </section>
+
+  <section id="einstellungen" hidden>
+    <div class="panel">
+      <h2>Netzwerk</h2>
+      <p class="steps">Aktiviert den Windows-Dateiserver und die Netzwerkerkennung und öffnet die Firewall für die Dateifreigabe und diese Webseite, nur in <b>privaten Netzen</b> und Domänen.</p>
+      <div class="acts"><button class="btn pri" id="netz">Netzwerkzugriff einrichten</button></div>
+    </div>
+    <div class="panel">
+      <h2>Autostart</h2>
+      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden mit Adminrechten starten</label>
+      <p class="hinweis">Die Freigaben bleiben auch ohne laufendes Programm bestehen. Das Programm wird für diese Webseite und zum Erkennen umgesteckter Laufwerke gebraucht. Lege die exe vorher in einen Ordner unter <b>C:\Program Files</b>.</p>
+    </div>
+    <form class="panel" id="f-admin">
+      <h2>Verwaltungskennwort ändern</h2>
+      <div class="f">
+        <label>Bisheriges Kennwort<input type="password" id="p-alt" required autocomplete="current-password"></label>
+        <label>Neues Kennwort<input type="password" id="p-neu" minlength="8" required autocomplete="new-password"></label>
+      </div>
+      <div class="acts"><button class="btn pri">Ändern</button><button type="button" class="btn" id="abmelden">Abmelden</button></div>
+    </form>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
