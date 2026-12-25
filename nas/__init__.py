@@ -1,2 +1,2 @@
 APP_NAME = "NAS-Dashboard-MK1"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"

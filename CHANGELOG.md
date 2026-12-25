@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.2.0
+- Läuft auf OpenWrt (GL.iNet Brume 2) über den Netzwerk-Core ab v2.2.5
+- Behoben: Installation scheiterte unter Python 3.9 an `zeroconf`
+
 ## v4.1.0
 - Ein Programm für beide Systeme: Windows-exe (GitHub Actions) wieder dabei, Linux läuft direkt
 

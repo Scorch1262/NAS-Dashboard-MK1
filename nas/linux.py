@@ -5,8 +5,10 @@ Hintergrund gehoert zu jedem ein Linux-Konto ohne Anmeldung, das nur fuer
 Samba da ist. Kennwoerter gehen ausschliesslich ueber die Standardeingabe.
 """
 
+import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -42,6 +44,12 @@ def lauf(*befehl, eingabe=None, pruefen=True):
     return p
 
 
+def vfs_vorhanden():
+    orte = ("/usr/lib/samba", "/usr/lib/*/samba", "/usr/lib64/samba")
+    return all(any(glob.glob(f"{o}/{muster}") for o in orte for muster in (f"vfs/{m}.so", f"vfs_{m}.so"))
+               for m in ("fruit", "streams_xattr"))
+
+
 def abschnitt(name, f):
     """Ein Freigabe-Abschnitt der Samba-Konfiguration."""
     alle = sorted(f["rechte"])
@@ -54,7 +62,7 @@ def abschnitt(name, f):
         z.append("   write list = " + " ".join(n for n in alle if f["rechte"][n] == "schreiben"))
     z += [f"   force user = {f['konto']}", "   create mask = 0660", "   force create mode = 0660",
           "   directory mask = 0770", "   force directory mode = 0770"]
-    if f["dateisystem"] not in OHNE_XATTR:
+    if f["dateisystem"] not in OHNE_XATTR and vfs_vorhanden():
         z += ["   vfs objects = fruit streams_xattr", "   fruit:metadata = stream",
               "   fruit:model = MacSamba"]
     return "\n".join(z) + "\n"
@@ -63,6 +71,7 @@ def abschnitt(name, f):
 class Linux:
     demo = False
     windows = False
+    shell = "/usr/sbin/nologin"
 
     def __init__(self, daten):
         self.stand = Path(daten) / "freigaben.json"
@@ -145,28 +154,49 @@ class Linux:
     def vorbereiten(self):
         if not shutil.which("smbd"):
             raise NasFehler("Samba fehlt. Bitte zuerst  sudo ./install.sh  ausführen.")
+        self._gruppe_und_dateikonto()
+        self._schreiben(self._freigaben())
+        if self._include():
+            self._neu_laden()
+
+    def _gruppe_und_dateikonto(self):
         try:
             grp.getgrnam(GRUPPE)
         except KeyError:
-            lauf("groupadd", "--system", GRUPPE)
+            lauf("groupadd", "-r", GRUPPE)
         try:
             pwd.getpwnam(DATEIKONTO)
         except KeyError:
-            lauf("useradd", "--system", "-M", "-U", "-s", "/usr/sbin/nologin", DATEIKONTO)
-        self._schreiben(self._freigaben())
-        conf = Path(SMB_CONF)
+            lauf("useradd", "-r", "-M", "-U", "-s", self.shell, DATEIKONTO)
+
+    def _include(self, ziel=None):
+        """Bindet die NAS-Konfiguration ein; True, wenn dabei etwas geaendert wurde."""
+        conf = Path(ziel or SMB_CONF)
         inhalt = conf.read_text() if conf.is_file() else "[global]\n"
         zeile = f"include = {NAS_CONF}"
-        if zeile not in inhalt:
-            conf.write_text(inhalt.rstrip("\n") + f"\n\n# {MARKE}\n{zeile}\n")
-            self._neu_laden()
+        if zeile in inhalt:
+            return False
+        conf.write_text(inhalt.rstrip("\n") + f"\n\n# {MARKE}\n{zeile}\n")
+        return True
+
+    def abschalten(self, ziel=None):
+        """Nimmt alle Freigaben aus Samba; Benutzer und Einstellungen bleiben."""
+        conf = Path(ziel or SMB_CONF)
+        if conf.is_file():
+            zeilen = conf.read_text().splitlines()
+            conf.write_text("\n".join(z for z in zeilen if z.strip() not in
+                                      (f"# {MARKE}", f"include = {NAS_CONF}")) + "\n")
+        for name in self._freigaben():
+            lauf("smbcontrol", "all", "close-share", name, pruefen=False)
+        self._neu_laden()
 
     def _schreiben(self, freigaben):
         kopf = (f"# Von {MARKE} erzeugt - Aenderungen werden ueberschrieben\n[global]\n"
                 "   server min protocol = SMB2\n   map to guest = never\n"
                 "   multicast dns register = no\n\n[homes]\n   available = no\n\n")
         neu = Path(NAS_CONF + ".neu")
-        neu.write_text(kopf + "\n".join(abschnitt(n, f) for n, f in sorted(freigaben.items())))
+        teile = [abschnitt(n, f) for n, f in sorted(freigaben.items())]
+        neu.write_text(kopf + "\n".join(teile) + "\n[global]\n")
         neu.chmod(0o644)
         os.replace(neu, NAS_CONF)
         self.stand.write_text(json.dumps(freigaben, ensure_ascii=False), encoding="utf-8")
@@ -188,11 +218,20 @@ class Linux:
                 ergebnis[teile[0]] = "D" not in teile[4]
         return ergebnis
 
+    def _sitzungen_text(self):
+        """Fuer Samba ohne "--json" (OpenWrt 21.02)."""
+        try:
+            aus = lauf("smbstatus", "-b", pruefen=False).stdout
+        except NasFehler:  # smbstatus nicht installiert
+            return []
+        zeilen = (re.match(r"\s*(\d+)\s+(\S+)\s+\S+\s+(\S+)", z) for z in aus.splitlines())
+        return [{"benutzer": m[2], "rechner": m[3], "dateien": 0, "pid": m[1]} for m in zeilen if m]
+
     def _sitzungen(self):
         try:
             d = json.loads(lauf("smbstatus", "--json", pruefen=False).stdout)
-        except ValueError:
-            return []
+        except (ValueError, NasFehler):
+            return self._sitzungen_text()
         offen = {}
         for datei in d.get("open_files", {}).values():
             for o in datei.get("opens", {}).values():
@@ -226,7 +265,7 @@ class Linux:
         try:
             pwd.getpwnam(name)
         except KeyError:
-            lauf("useradd", "-M", "-N", "-g", GRUPPE, "-s", "/usr/sbin/nologin", name)
+            lauf("useradd", "-M", "-N", "-g", GRUPPE, "-s", self.shell, name)
         else:
             if name not in self._konten():
                 raise NasFehler(f"Der Name „{name}“ ist auf diesem System bereits vergeben.")
@@ -267,7 +306,10 @@ class Linux:
         regeln = f"u:{DATEIKONTO}:rwX,d:u:{DATEIKONTO}:rwX"
         if besitzer not in ("root", DATEIKONTO):
             regeln += f",d:u:{besitzer}:rwX"  # bisheriger Besitzer behaelt Zugriff
-        lauf("setfacl", "-R", "-P", "-m", regeln, pfad)
+        try:
+            lauf("setfacl", "-R", "-P", "-m", regeln, pfad)
+        except NasFehler:
+            return besitzer  # setfacl fehlt oder Dateisystem ohne ACL
         for eltern in Path(pfad).parents:  # nur durchgehen, nicht lesen
             if not eltern.stat().st_mode & 0o001:
                 lauf("setfacl", "-m", f"u:{DATEIKONTO}:x", str(eltern))
@@ -295,5 +337,5 @@ class Linux:
         self._schreiben(freigaben)
         self._neu_laden()
         lauf("smbcontrol", "all", "close-share", name, pruefen=False)
-        if pfad and f["dateisystem"] in POSIX and os.path.isdir(pfad):
+        if pfad and f["konto"] == DATEIKONTO and f["dateisystem"] in POSIX and os.path.isdir(pfad):
             lauf("setfacl", "-R", "-P", "-x", f"u:{DATEIKONTO},d:u:{DATEIKONTO}", pfad, pruefen=False)

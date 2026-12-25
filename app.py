@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import getpass
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from nas.fehler import NasFehler
 from nas.kern import Nas
 from nas.linux import Linux
 from nas.nachbildung import Nachbildung
+from nas.openwrt import VORLAGE, OpenWrt, openwrt
 from nas.web import TYPEN, Server, lan_ip
 from nas.windows_system import Windows
 
@@ -30,6 +32,12 @@ DATEN = "/etc/nas-dashboard"  # Linux; unter Windows: Ordner "daten" neben der e
 # Mitgelieferte Dateien (in der exe entpackt) und Ordner, in dem das Programm liegt
 PROGRAMM = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 PROGRAMMORDNER = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+
+
+def temp_ordner():
+    # Windows sperrt Dateien manchmal noch beim Aufraeumen; die Option gibt es ab Python 3.10
+    extra = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
+    return tempfile.TemporaryDirectory(**extra)
 
 
 def demo_fuellen(nas):
@@ -50,7 +58,7 @@ def selbsttest():
     """Prueft Weboberflaeche, Symbole und Schnittstelle, ohne etwas am System zu aendern."""
     import json
     import urllib.request
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as ordner:
+    with temp_ordner() as ordner:
         nas = Nas(Nachbildung(ordner), ordner, os.path.join(ordner, "programm"))
         demo_fuellen(nas)
         server = Server(("127.0.0.1", 0), nas, PROGRAMM / "web")
@@ -84,9 +92,29 @@ def nas_oeffnen(ordner):
     ordner = Path(ordner)
     ordner.mkdir(parents=True, exist_ok=True)
     ordner.chmod(0o700)
-    system = Linux(ordner)
+    system = OpenWrt(ordner) if openwrt() else Linux(ordner)
     system.vorbereiten()
     return Nas(system, ordner, PROGRAMMORDNER)
+
+
+def abschalten(ordner):
+    system = OpenWrt(ordner) if openwrt() else Linux(ordner)
+    system.abschalten(VORLAGE if openwrt() and os.path.isfile(VORLAGE) else None)
+    if openwrt():
+        subprocess.run(["/etc/init.d/samba4", "restart"], check=False)
+    print("Freigaben abgeschaltet.")
+
+
+def erstkennwort(nas, datei):
+    """Fuer Rechner ohne Bildschirm: Zufallskennwort erzeugen und in eine Datei legen."""
+    if nas.konfig["admin"]:
+        return
+    kennwort = secrets.token_urlsafe(12)
+    fd = os.open(datei, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(kennwort + "\n")
+    nas.admin_setzen(kennwort)
+    print(f"Erstkennwort fuer die Verwaltung steht in {datei}")
 
 
 def kennwort_setzen(ordner):
@@ -102,7 +130,6 @@ def kennwort_setzen(ordner):
 
 def samba_test():
     """Echter SMB-Test mit laufendem smbd: Konten, Freigabe, Rechte, Aufraeumen."""
-    import secrets
     import shutil
     kennwort = "Nt-" + secrets.token_urlsafe(12)
     schreiber, leser, freigabe = "nastest_s", "nastest_l", "Nas Test"
@@ -243,6 +270,8 @@ def main():
     p.add_argument("--demo", action="store_true", help="Beispieldaten, aendert nichts am System")
     p.add_argument("--kennwort", action="store_true", help="Linux: Verwaltungskennwort setzen")
     p.add_argument("--kein-browser", action="store_true", help="Windows: Browser nicht oeffnen")
+    p.add_argument("--erstkennwort", metavar="DATEI", help="Linux: Zufallskennwort anlegen, falls keines gesetzt")
+    p.add_argument("--abschalten", action="store_true", help="Linux: alle Freigaben aus Samba nehmen")
     p.add_argument("--windows-test", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--selbsttest", action="store_true")
     p.add_argument("--samba-test", action="store_true", help="echter SMB-Test (sudo, smbd muss laufen)")
@@ -256,21 +285,27 @@ def main():
             return selbsttest()
         if args.windows_test:
             return windows_test()
+        if args.abschalten:
+            abschalten(args.daten or DATEN)
+            return 0
         if args.samba_test:
             return samba_test()
         if args.kennwort:
             kennwort_setzen(args.daten or DATEN)
             return 0
         if args.demo:
-            temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            temp = temp_ordner()
             nas = Nas(Nachbildung(temp.name), temp.name, os.path.join(temp.name, "programm"))
             demo_fuellen(nas)
         elif os.name == "nt":
             nas = windows_oeffnen(args.daten)
         else:
             nas = nas_oeffnen(args.daten or DATEN)
+            if args.erstkennwort:
+                erstkennwort(nas, args.erstkennwort)
         try:
             server = Server((args.host, args.port), nas, PROGRAMM / "web")
+            server.erstkennwort = args.erstkennwort
         except OSError:
             raise NasFehler(f"Port {args.port} ist belegt. Läuft das Programm schon? "
                             f"Anderer Port: --port {args.port + 1}") from None

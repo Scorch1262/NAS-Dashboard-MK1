@@ -86,6 +86,16 @@ class KernLinux(Basis):
         self.assertEqual(self.nas.konfig["einbinden"], ["77aa-neu"])
         self.assertEqual(self.system.unbenutzt(), [])
 
+    def test_konfiguration_endet_im_global_abschnitt(self):
+        import nas.linux as linux
+        with tempfile.TemporaryDirectory() as t:
+            alt, linux.NAS_CONF = linux.NAS_CONF, os.path.join(t, "nas.conf")
+            try:
+                linux.Linux(t)._schreiben({})
+                self.assertTrue(Path(linux.NAS_CONF).read_text().endswith("[global]\n"))
+            finally:
+                linux.NAS_CONF = alt
+
     def test_samba_abschnitt_ohne_rechte_ist_gesperrt(self):
         f = {"pfad": "/srv/a", "rechte": {}, "konto": "nas-daten", "dateisystem": "ext4"}
         self.assertIn("available = no", abschnitt("A", f))

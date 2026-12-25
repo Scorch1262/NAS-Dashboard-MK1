@@ -1,4 +1,4 @@
-# NAS-Dashboard-MK1 (v4.1.0)
+# NAS-Dashboard-MK1 (v4.2.0)
 
 <img src="web/icon-192.png" width="96" alt="Logo">
 
@@ -16,17 +16,17 @@ Macht aus einem Windows-PC oder Linux-Rechner ein NAS mit SMB-Freigaben für Win
 5. Unter **Benutzer** Konten anlegen, unter **Freigaben** Ordner freigeben.
 6. Optional **Autostart** aktivieren.
 
-**exe bauen:** Inhalt dieser ZIP in ein GitHub-Repo legen und auf `main` pushen. Die fertige ZIP liegt unter **Actions → Lauf → Artifacts**, ein Tag `v4.1.0` erzeugt ein Release. Benutzer sind versteckte Windows-Konten (Gruppe `NAS-Benutzer`), die nur das Programm verwaltet.
+**exe bauen:** Inhalt dieser ZIP in ein GitHub-Repo legen und auf `main` pushen. Die fertige ZIP liegt unter **Actions → Lauf → Artifacts**, ein Tag `v4.2.0` erzeugt ein Release. Benutzer sind versteckte Windows-Konten (Gruppe `NAS-Benutzer`), die nur das Programm verwaltet.
 
 ## Linux
 Läuft direkt, ohne GitHub Actions und ohne Windows.
 
 ### Voraussetzungen
-Debian, Ubuntu oder Raspberry Pi OS mit systemd und Internet für die Installation. OpenWrt und andere Paketverwaltungen werden nicht unterstützt.
+Debian, Ubuntu oder Raspberry Pi OS mit systemd und Internet für die Installation. Für OpenWrt (GL.iNet Brume 2) siehe unten.
 
 ### Installieren
 ```sh
-unzip NAS-Dashboard-MK1-v4.1.0.zip
+unzip NAS-Dashboard-MK1-v4.2.0.zip
 cd NAS-Dashboard-MK1
 sudo sh install.sh
 ```
@@ -39,7 +39,10 @@ Das Skript installiert Samba und die Zusatzpakete, fragt nach dem Verwaltungsken
 
 Auf dem Systemlaufwerk sind nur Ordner unter `/srv`, `/mnt`, `/media`, `/data` und in Benutzerordnern unter `/home` erlaubt.
 
-## Verbinden (beide Systeme)
+## OpenWrt / Brume 2
+Installation und Updates über den [Netzwerk-Core](https://github.com/Scorch1262/Network-Core-MK1) ab v2.2.5. Das Erstkennwort steht in `/root/Netzwerk-Core/nas-kennwort.txt`. Freigegeben werden Ordner auf angeschlossenen Laufwerken, die OpenWrt selbst einhängt. Die Freigaben bleiben erreichbar, wenn der Dienst gestoppt ist.
+
+## Verbinden
 | Gerät | Weg |
 |---|---|
 | Windows | `\\NASNAME\Freigabe` |

@@ -46,6 +46,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, adresse, nas, web_ordner):
         self.nas, self.web = nas, Path(web_ordner)
         self.sitzungen, self.fehlversuche = {}, {}
+        self.erstkennwort = None  # Datei mit dem Erstkennwort
         self.sperre = threading.Lock()
         super().__init__(adresse, Handler)
 
@@ -177,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
             if not kennwort_passt(str(d.get("alt", "")), nas.konfig["admin"]):
                 raise NasFehler("Das bisherige Kennwort ist falsch.")
             nas.admin_setzen(d["neu"])
+            if server.erstkennwort:  # Zettel mit dem alten Kennwort entfernen
+                Path(server.erstkennwort).unlink(missing_ok=True)
             server.sitzungen.clear()
             return self.antwort(200, {"ok": True}, cookie=self.neue_sitzung())
         aktionen = {
