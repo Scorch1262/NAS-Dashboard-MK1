@@ -1,0 +1,12 @@
+[Unit]
+Description=NAS-Dashboard-MK1
+After=network-online.target smbd.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/nas-dashboard/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

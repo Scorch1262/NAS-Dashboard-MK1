@@ -1,52 +1,57 @@
-# NAS-Dashboard-MK1 (v3.0.0)
+# NAS-Dashboard-MK1 (v4.0.0)
 
 <img src="web/icon-192.png" width="96" alt="Logo">
 
-Macht aus einem Windows-PC ein NAS mit echten SMB-Freigaben für Windows, Mac, iPad und iPhone. Benutzer und Ordner werden auf einer Webseite verwaltet.
+Macht aus einem Linux-Rechner ein NAS mit SMB-Freigaben für Windows, Mac, iPad und iPhone. Benutzer und Ordner werden auf einer Webseite verwaltet.
 
 ![Übersicht](docs/uebersicht.png)
 ![Freigaben](docs/freigaben.png)
 ![Benutzer](docs/benutzer.png)
 
-## Funktionen
-- SMB-Freigaben einzelner Ordner (keine ganzen Laufwerke), mehrere Laufwerke
-- Benutzer anlegen, sperren, löschen, Kennwort setzen; Rechte je Freigabe
-- Erscheint im Windows-Explorer unter „Netzwerk“ und im Mac-Finder (Bonjour)
-- Laufwerke werden an der Datenträger-Kennung erkannt
-- Weboberfläche als Web-App mit eigenem Icon
+## Voraussetzungen
+Debian, Ubuntu oder Raspberry Pi OS mit systemd und Internet für die Installation. Windows, OpenWrt und andere Paketverwaltungen werden nicht unterstützt.
 
-## Einrichtung
-1. Den entpackten Ordner nach `C:\Program Files\NAS-Dashboard-MK1` kopieren.
-2. `NAS-Dashboard-MK1.exe` starten und die Administratorabfrage bestätigen.
-3. Im Browser das Verwaltungskennwort festlegen (nur direkt an diesem PC).
-4. **Einstellungen → Netzwerkzugriff einrichten**. Das Windows-Netzwerk muss auf „Privat“ stehen.
-5. Unter **Benutzer** Konten anlegen, unter **Freigaben** Ordner freigeben.
-6. Optional **Autostart** aktivieren.
+## Installieren
+```sh
+unzip NAS-Dashboard-MK1-v4.0.0.zip
+cd NAS-Dashboard-MK1
+sudo sh install.sh
+```
+Das Skript installiert Samba und die Zusatzpakete, fragt nach dem Verwaltungskennwort und startet den Dienst. Danach im Browser `http://IP-des-NAS:8120` öffnen.
+
+## Einrichten
+1. Unter **Übersicht** ein USB-Laufwerk **einbinden** (falls nicht schon eingebunden; es wird nichts formatiert).
+2. Unter **Benutzer** Konten anlegen.
+3. Unter **Freigaben** einen Ordner wählen und die Rechte vergeben.
+
+Auf dem Systemlaufwerk sind nur Ordner unter `/srv`, `/mnt`, `/media`, `/data` und in Benutzerordnern unter `/home` erlaubt.
 
 ## Verbinden
 | Gerät | Weg |
 |---|---|
-| Windows | `\\PCNAME\Freigabe`, Benutzer `PCNAME\name` |
+| Windows | `\\NASNAME\Freigabe` |
 | Mac | Finder → Netzwerk, oder ⌘K → `smb://IP/Freigabe` |
 | iPad/iPhone | Dateien → … → Mit Server verbinden → `smb://IP` |
 
-## Als Web-App auf dem iPad
-In Safari `http://IP-des-PCs:8120` öffnen → Teilen → **Zum Home-Bildschirm**.
+Web-App auf dem iPad: Seite in Safari öffnen → Teilen → **Zum Home-Bildschirm**.
 
-## So funktioniert die Benutzerverwaltung
-Wie bei NAS-Geräten verwaltest du Benutzer nur in der Weboberfläche. Das Programm legt dazu im Hintergrund lokale Windows-Konten an (Gruppe `NAS-Benutzer`, nicht auf dem Anmeldebildschirm). Es ändert nur diese Konten und nur selbst angelegte Freigaben. Ein Benutzername darf nicht schon als Windows-Konto existieren.
+## Benutzer
+Benutzer verwaltest du nur auf der Webseite. Im Hintergrund gehört zu jedem ein Linux-Konto ohne Anmeldemöglichkeit (Gruppe `nas-benutzer`), das nur für Samba da ist – so wie bei NAS-Geräten.
 
-## Umstieg
-- **Von v2.0.0:** neue exe in den Programmordner kopieren und den Ordner `daten` mitnehmen. Freigaben und Rechte bleiben, **jedes Benutzerkennwort muss einmal neu gesetzt werden**. Autostart neu aktivieren.
-- **Von v1.0.0:** ebenso; die Benutzer werden übernommen. Freigaben ganzer Laufwerke werden entfernt.
+## Was am System geändert wird
+- Eine `include`-Zeile in `/etc/samba/smb.conf`; Freigaben stehen in `/etc/samba/nas-dashboard.conf`
+- Die Standard-Freigabe `[homes]` wird abgeschaltet, SMB1 ist gesperrt
+- Freigegebene Ordner bekommen Dateirechte für das Konto `nas-daten`
+- Daten des Programms: `/etc/nas-dashboard`
 
-## Sicherheit
-- Nur im eigenen Netz verwenden, keine Portweiterleitung. Die Weboberfläche läuft über unverschlüsseltes HTTP.
-- Freigaben und Konten bleiben nach dem Beenden bestehen. Zum Entfernen zuerst Freigaben und Benutzer auf der Webseite löschen.
-- Verwaltungskennwort vergessen: `daten\config.json` mit Adminrechten öffnen, `"admin"` auf `""` setzen, neu starten.
+## Befehle
+| Zweck | Befehl |
+|---|---|
+| Aktualisieren | neue ZIP entpacken, `sudo sh install.sh` |
+| Kennwort neu setzen | `sudo nas-dashboard --kennwort` |
+| Meldungen ansehen | `journalctl -u nas-dashboard` |
+| Ansehen ohne Installation | `python3 app.py --demo` |
+| SMB-Test | `sudo nas-dashboard --samba-test` |
+| Entfernen | `sudo sh deinstallieren.sh` |
 
-## Optionen
-`--port 8120` · `--host 127.0.0.1` · `--kein-browser` · `--demo`
-
-## exe bauen
-Inhalt dieser ZIP in ein GitHub-Repo legen und auf `main` pushen. Die fertige ZIP liegt unter **Actions → Lauf → Artifacts**. Ein Tag `v3.0.0` erzeugt zusätzlich ein Release. Am Ende läuft ein echter SMB-Test auf dem Build-Server.
+Nur im eigenen Netz verwenden, keine Portweiterleitung: Die Weboberfläche läuft über unverschlüsseltes HTTP.

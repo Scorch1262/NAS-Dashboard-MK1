@@ -10,10 +10,10 @@ from pathlib import Path
 import app
 from nas.fehler import NasFehler
 from nas.kern import Nas
-from nas.system import Nachbildung
+from nas.system import Nachbildung, abschnitt
 from nas.web import Server
 
-DATEN, SYSTEM = "5E6F7081", "1A2B3C4D"
+DATEN, SYSTEM = "5e6f-daten", "1a2b-system"
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -31,12 +31,12 @@ class Kern(Basis):
         self.nas.freigabe_speichern(name, platte, ordner, rechte or {}, neu=True)
 
     def test_keine_ganzen_laufwerke_und_systemordner(self):
-        for platte, ordner in ((DATEN, ""), (DATEN, "/"), (DATEN, "\\"), (DATEN, "a/../.."),
-                               (DATEN, "$RECYCLE.BIN"), (SYSTEM, "Windows"), (SYSTEM, "Users"),
-                               (SYSTEM, "Users/x"), (SYSTEM, "Users/x/AppData/y")):
+        for platte, ordner in ((DATEN, ""), (DATEN, "/"), (DATEN, "a/../.."), (DATEN, "lost+found"),
+                               (DATEN, "a%U"), (SYSTEM, "etc"), (SYSTEM, "srv"), (SYSTEM, "home/x"),
+                               (SYSTEM, "home/x/.ssh"), (SYSTEM, "srv/nas-laufwerke/abc"), (SYSTEM, "root/x")):
             with self.assertRaises(NasFehler, msg=ordner):
                 self.neu("T", ordner, platte=platte)
-        self.neu("T", "Users/x/Bilder", platte=SYSTEM)
+        self.neu("T", "home/x/Bilder", platte=SYSTEM)
 
     def test_verknuepfung_auf_laufwerk_wird_abgelehnt(self):
         wurzel = self.system.platten[1]["wurzel"]
@@ -49,14 +49,14 @@ class Kern(Basis):
 
     def test_keine_ueberschneidung(self):
         self.neu("A", "Daten/Eins")
-        for ordner in ("Daten", "daten/eins/unter"):
+        for ordner in ("Daten", "Daten/Eins/unter"):
             with self.assertRaises(NasFehler):
                 self.neu("B", ordner)
         self.neu("C", "Daten/Einszwei")
 
     def test_eigene_benutzer(self):
         self.nas.benutzer_neu("anna", "kennwort123")
-        for name, kennwort in (("Anna", "kennwort123"), ("a b", "kennwort123"),
+        for name, kennwort in (("Anna", "kennwort123"), ("a b", "kennwort123"), ("root", "kennwort123"),
                                ("ben", "kurz")):
             with self.assertRaises(NasFehler):
                 self.nas.benutzer_neu(name, kennwort)
@@ -76,31 +76,17 @@ class Kern(Basis):
         self.nas.abgleich()
         self.assertIn("A", self.system.freigaben)
 
-    def laden(self, inhalt):
-        Path(self.temp, "config.json").write_text(json.dumps(inhalt), encoding="utf-8")
-        return Nas(self.system, self.temp, os.path.join(self.temp, "programm"))
+    def test_einbinden_wird_gemerkt(self):
+        self.nas.einbinden("77aa-neu")
+        self.assertEqual(self.nas.konfig["einbinden"], ["77aa-neu"])
+        self.assertEqual(self.system.unbenutzt(), [])
 
-    def test_uebernahme_aus_version_2(self):
-        nas = self.laden({"version": 2, "admin": "x:y", "benutzer": {"anna": {"digest": "abc", "aktiv": True}},
-                          "freigaben": {"A": {"laufwerk": DATEN, "ordner": "a", "rechte": {"anna": "lesen"}}}})
-        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "a"))
-        nas.abgleich()
-        self.assertNotIn("digest", nas.konfig["benutzer"]["anna"])
-        self.assertFalse(nas.uebersicht()["benutzer"][0]["konto"])
-        self.assertEqual(self.system.freigaben["A"]["rechte"], {})
-        nas.benutzer_kennwort("anna", "kennwort123")
-        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
-
-    def test_uebernahme_aus_version_1(self):
-        self.system.konten["anna"] = True
-        self.system.freigaben["Ganz"] = {"pfad": "D:", "rechte": {}}
-        nas = self.laden({"admin": "x:y", "freigaben": {
-            "Ganz": {"laufwerk": DATEN, "ordner": "", "rechte": {}},
-            "Ordner": {"laufwerk": DATEN, "ordner": "NAS\\x", "rechte": {"anna": "lesen"}}}})
-        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "NAS", "x"))
-        nas.abgleich()
-        self.assertEqual(list(self.system.freigaben), ["Ordner"])
-        self.assertIn("anna", nas.konfig["benutzer"])
+    def test_samba_abschnitt_ohne_rechte_ist_gesperrt(self):
+        f = {"pfad": "/srv/a", "rechte": {}, "konto": "nas-daten", "dateisystem": "ext4"}
+        self.assertIn("available = no", abschnitt("A", f))
+        f["rechte"] = {"anna": "lesen", "ben": "schreiben"}
+        self.assertIn("valid users = anna ben\n", abschnitt("A", f))
+        self.assertIn("write list = ben\n", abschnitt("A", f))
 
 
 class Web(Basis):

@@ -1,294 +1,337 @@
-"""Zugriff auf Windows: Laufwerke, Systemkonten und SMB-Freigaben.
+"""Zugriff auf Linux: Laufwerke, Samba-Konten und SMB-Freigaben.
 
-Wie bei einem NAS-Geraet werden Benutzer nur im Programm verwaltet; die
-zugehoerigen Systemkonten laufen unsichtbar im Hintergrund.
-Alle Werte gehen als JSON ueber die Standardeingabe an PowerShell. Sie werden nie
-in den Befehlstext eingesetzt und stehen nie in der Befehlszeile (Kennwoerter!).
+Wie bei einem NAS-Geraet werden Benutzer nur im Programm verwaltet. Im
+Hintergrund gehoert zu jedem ein Linux-Konto ohne Anmeldung, das nur fuer
+Samba da ist. Kennwoerter gehen ausschliesslich ueber die Standardeingabe.
 """
 
-import base64
-import ctypes
+import grp
 import json
 import os
+import pwd
 import shutil
 import subprocess
-import sys
+from pathlib import Path
 
 from .fehler import NasFehler
 
 MARKE = "NAS-Dashboard-MK1"
-KEIN_FENSTER = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-KOPF = r"""
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$d = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$gruppe = 'NAS-Benutzer'
-$marke = 'NAS-Dashboard-MK1'
-$liste = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
-function Konto($n) { "$env:COMPUTERNAME\$n" }
-function Verwaltet($n) {
-  $g = Get-LocalGroupMember -Group $gruppe -ErrorAction SilentlyContinue
-  [bool]($g | Where-Object { ($_.Name -split '\\')[-1] -ieq $n })
-}
-function Pruefe($n) { if (-not (Verwaltet $n)) { throw "Kein Benutzer dieses NAS: $n" } }
-function Trennen($n) {
-  Get-SmbSession -ErrorAction SilentlyContinue |
-    Where-Object { ($_.ClientUserName -split '\\')[-1] -ieq $n } |
-    Close-SmbSession -Force -ErrorAction SilentlyContinue
-}
-function Eigene($n) {
-  $s = Get-SmbShare -Name $n -ErrorAction SilentlyContinue
-  if ($s -and $s.Description -ne $marke) { throw "Eine fremde Freigabe heisst bereits '$n'." }
-  $s
-}
-"""
-
-SKRIPTE = {
-    "vorbereiten": r"""
-if (-not (Get-LocalGroup -Name $gruppe -ErrorAction SilentlyContinue)) {
-  New-LocalGroup -Name $gruppe -Description 'Konten von NAS-Dashboard-MK1' | Out-Null
-}
-""",
-    "status": r"""
-$benutzer = @(Get-LocalGroupMember -Group $gruppe -ErrorAction SilentlyContinue | ForEach-Object {
-  $u = Get-LocalUser -Name (($_.Name -split '\\')[-1]) -ErrorAction SilentlyContinue
-  if ($u) { @{ name = $u.Name; aktiv = [bool]$u.Enabled } }
-})
-$freigaben = @(Get-SmbShare | Where-Object { $_.Description -eq $marke } | ForEach-Object {
-  $rechte = @{}
-  Get-SmbShareAccess -Name $_.Name | Where-Object { "$($_.AccessControlType)" -eq 'Allow' } | ForEach-Object {
-    $teile = $_.AccountName -split '\\'
-    if ($teile[0] -ieq $env:COMPUTERNAME) {
-      $rechte[$teile[-1]] = if ("$($_.AccessRight)" -eq 'Read') { 'lesen' } else { 'schreiben' }
-    }
-  }
-  @{ name = $_.Name; pfad = $_.Path; rechte = $rechte }
-})
-$sitzungen = @(Get-SmbSession -ErrorAction SilentlyContinue | ForEach-Object {
-  @{ benutzer = ($_.ClientUserName -split '\\')[-1]; rechner = "$($_.ClientComputerName)"; dateien = [int]$_.NumOpens }
-})
-$netze = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
-  @{ name = $_.Name; art = "$($_.NetworkCategory)" }
-})
-@{ benutzer = $benutzer; freigaben = $freigaben; sitzungen = $sitzungen; netze = $netze } |
-  ConvertTo-Json -Depth 5 -Compress
-""",
-    # Legt das Systemkonto an oder setzt bei einem NAS-Konto das Kennwort neu.
-    "benutzer_setzen": r"""
-$pw = ConvertTo-SecureString $d.kennwort -AsPlainText -Force
-if (Get-LocalUser -Name $d.name -ErrorAction SilentlyContinue) {
-  if (-not (Verwaltet $d.name)) { throw "Der Name '$($d.name)' ist bereits vergeben (Windows-Konto)." }
-  Set-LocalUser -Name $d.name -Password $pw
-  Trennen $d.name
-} else {
-  New-LocalUser -Name $d.name -Password $pw -PasswordNeverExpires -Description 'NAS-Konto' | Out-Null
-  try {
-    Add-LocalGroupMember -Group $gruppe -Member $d.name
-  } catch {
-    Remove-LocalUser -Name $d.name
-    throw
-  }
-}
-# Konto nicht auf dem Windows-Anmeldebildschirm anzeigen
-if (-not (Test-Path $liste)) { New-Item -Path $liste -Force | Out-Null }
-New-ItemProperty -Path $liste -Name $d.name -Value 0 -PropertyType DWord -Force | Out-Null
-""",
-    "benutzer_aktiv": r"""
-Pruefe $d.name
-if ($d.aktiv) { Enable-LocalUser -Name $d.name } else { Disable-LocalUser -Name $d.name; Trennen $d.name }
-""",
-    "benutzer_weg": r"""
-if (Get-LocalUser -Name $d.name -ErrorAction SilentlyContinue) {
-  Pruefe $d.name
-  Trennen $d.name
-  Get-SmbShare | Where-Object { $_.Description -eq $marke } | ForEach-Object {
-    Revoke-SmbShareAccess -Name $_.Name -AccountName (Konto $d.name) -Force -ErrorAction SilentlyContinue | Out-Null
-  }
-  Remove-LocalUser -Name $d.name
-  Remove-ItemProperty -Path $liste -Name $d.name -ErrorAction SilentlyContinue
-}
-""",
-    "freigabe_setzen": r"""
-$s = Eigene $d.name
-$lesen = @($d.lesen | ForEach-Object { Konto $_ })
-$schreiben = @($d.schreiben | ForEach-Object { Konto $_ })
-if ($d.ntfs) {
-  $aus = & icacls.exe $d.pfad /grant "$($gruppe):(OI)(CI)M" /Q 2>&1
-  if ($LASTEXITCODE -ne 0) { throw "Dateirechte konnten nicht gesetzt werden: $aus" }
-}
-if ($s) { Remove-SmbShare -Name $d.name -Force }
-$p = @{ Name = $d.name; Path = $d.pfad; Description = $marke; FolderEnumerationMode = 'AccessBased' }
-if ($lesen.Count) { $p.ReadAccess = $lesen }
-if ($schreiben.Count) { $p.ChangeAccess = $schreiben }
-# Ohne jede Angabe wuerde Windows "Jeder: Lesen" vergeben - dann nur Administratoren.
-if (-not ($lesen.Count + $schreiben.Count)) {
-  $p.FullAccess = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value
-}
-New-SmbShare @p | Out-Null
-""",
-    "freigabe_weg": r"""
-if (Eigene $d.name) { Remove-SmbShare -Name $d.name -Force }
-if ($d.ntfs -and (Test-Path -LiteralPath $d.pfad)) { & icacls.exe $d.pfad /remove:g $gruppe /Q 2>&1 | Out-Null }
-""",
-    "netzwerk": r"""
-Set-Service -Name LanmanServer -StartupType Automatic
-Start-Service -Name LanmanServer
-# Netzwerkerkennung: PC erscheint im Windows-Explorer unter "Netzwerk"
-foreach ($n in 'fdPHost', 'FDResPub') {
-  try { Set-Service -Name $n -StartupType Automatic; Start-Service -Name $n } catch {}
-}
-# Datei- und Druckerfreigabe nur fuer private Netze und Domaenen (sprachunabhaengige Gruppe)
-Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' |
-  Where-Object { "$($_.Profile)" -match 'Private|Domain' } | Enable-NetFirewallRule
-Get-NetFirewallRule -DisplayName $marke -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName $marke -Direction Inbound -Protocol TCP -LocalPort ([int]$d.port) -Action Allow -Profile Private,Domain | Out-Null
-# Bonjour (Anzeige im Mac-Finder)
-New-NetFirewallRule -DisplayName $marke -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private,Domain | Out-Null
-""",
-}
-
-FUSS = r"""
-} catch {
-  [Console]::Error.WriteLine($_.Exception.Message)
-  exit 1
-}
-exit 0
-"""
+GRUPPE = "nas-benutzer"      # alle NAS-Benutzer
+DATEIKONTO = "nas-daten"     # diesem Konto gehoeren die Dateien der Freigaben
+EINHAENGEN = "/srv/nas-laufwerke"
+SMB_CONF = "/etc/samba/smb.conf"
+NAS_CONF = "/etc/samba/nas-dashboard.conf"
+POSIX = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"}
+OHNE_XATTR = {"vfat", "exfat", "msdos"}
+EINBINDBAR = POSIX | OHNE_XATTR | {"ntfs"}
 
 
-def powershell(name, daten=None):
-    skript = base64.b64encode((KOPF + "try {\n" + SKRIPTE[name] + FUSS).encode("utf-16-le")).decode()
-    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                       r"System32\WindowsPowerShell\v1.0\powershell.exe")
+def lauf(*befehl, eingabe=None, pruefen=True):
     try:
-        p = subprocess.run(
-            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", skript],
-            input=json.dumps(daten or {}).encode("ascii"), capture_output=True,
-            timeout=600, creationflags=KEIN_FENSTER)
+        p = subprocess.run(befehl, input=eingabe, capture_output=True, text=True, timeout=900,
+                           errors="replace", env={**os.environ, "LC_ALL": "C.UTF-8"})
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise NasFehler(f"PowerShell-Aufruf fehlgeschlagen: {exc}") from None
-    if p.returncode:
-        zeilen = p.stderr.decode("utf-8", "replace").splitlines()
-        raise NasFehler(next((z.strip() for z in zeilen if z.strip()), "Unbekannter Windows-Fehler.")[:300])
-    return p.stdout.decode("utf-8-sig", "replace").strip()
+        raise NasFehler(f"{befehl[0]} fehlgeschlagen: {exc}") from None
+    if pruefen and p.returncode:
+        zeilen = [z.strip() for z in (p.stderr + p.stdout).splitlines() if z.strip()]
+        raise NasFehler(f"{befehl[0]}: {zeilen[-1] if zeilen else 'Fehler'}"[:300])
+    return p
 
 
-class Windows:
+def abschnitt(name, f):
+    """Ein Freigabe-Abschnitt der Samba-Konfiguration."""
+    alle = sorted(f["rechte"])
+    z = [f"[{name}]", f"   comment = {MARKE}", f"   path = {f['pfad']}", "   browseable = yes",
+         "   guest ok = no", "   read only = yes", "   access based share enum = yes"]
+    if not alle:
+        z.append("   available = no")  # leeres "valid users" hiesse: jeder darf
+    else:
+        z.append("   valid users = " + " ".join(alle))
+        z.append("   write list = " + " ".join(n for n in alle if f["rechte"][n] == "schreiben"))
+    z += [f"   force user = {f['konto']}", "   create mask = 0660", "   force create mode = 0660",
+          "   directory mask = 0770", "   force directory mode = 0770"]
+    if f["dateisystem"] not in OHNE_XATTR:
+        z += ["   vfs objects = fruit streams_xattr", "   fruit:metadata = stream",
+              "   fruit:model = MacSamba"]
+    return "\n".join(z) + "\n"
+
+
+class Linux:
     demo = False
 
+    def __init__(self, daten):
+        self.stand = Path(daten) / "freigaben.json"
+
+    def _freigaben(self):
+        try:
+            return json.loads(self.stand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    # ----- Laufwerke -----
+    def _geraete(self):
+        p = lauf("lsblk", "-J", "-b", "-l", "-o", "PATH,TYPE,FSTYPE,UUID,LABEL,SIZE,RM,TRAN,MOUNTPOINT",
+                 pruefen=False)
+        try:
+            return json.loads(p.stdout)["blockdevices"]
+        except (ValueError, KeyError):
+            return []
+
     def laufwerke(self):
-        k = ctypes.windll.kernel32
-        k.SetErrorMode(1)  # keine Meldungsfenster bei leeren Laufwerken
-        maske = k.GetLogicalDrives()
-        system = os.environ.get("SystemDrive", "C:").upper()
-        ergebnis = []
-        for i in range(26):
-            if not maske >> i & 1:
+        p = lauf("findmnt", "-J", "-l", "-o", "TARGET,SOURCE,FSTYPE,UUID,LABEL", pruefen=False)
+        try:
+            eintraege = json.loads(p.stdout)["filesystems"]
+        except (ValueError, KeyError):
+            return []
+        geraete = {g["path"]: g for g in self._geraete()}
+        ergebnis = {}
+        for e in sorted(eintraege, key=lambda e: len(e["target"])):
+            ziel, quelle = e["target"], (e.get("source") or "").split("[")[0]
+            if not quelle.startswith("/dev/") or quelle.startswith("/dev/loop") \
+                    or ziel.startswith(("/boot", "/snap", "/var/")) or not os.path.exists(quelle) \
+                    or e.get("fstype") not in EINBINDBAR | {"fuseblk"}:
                 continue
-            buchstabe = f"{chr(65 + i)}:"
-            wurzel = buchstabe + "\\"
-            art = k.GetDriveTypeW(wurzel)
-            if art not in (2, 3):  # nur Wechsel- und Festplatten
-                continue
-            name = ctypes.create_unicode_buffer(261)
-            dateisystem = ctypes.create_unicode_buffer(261)
-            seriennr = ctypes.c_uint32()
-            if not k.GetVolumeInformationW(wurzel, name, 261, ctypes.byref(seriennr),
-                                           None, None, dateisystem, 261):
-                continue
+            g = geraete.get(os.path.realpath(quelle), {})
+            kennung = e.get("uuid") or g.get("uuid") or quelle
             try:
-                platz = shutil.disk_usage(wurzel)
+                platz = shutil.disk_usage(ziel)
             except OSError:
                 continue
-            ergebnis.append({
-                "wurzel": wurzel, "kurz": buchstabe, "name": name.value or "Datenträger",
-                "id": f"{seriennr.value:08X}", "dateisystem": dateisystem.value,
-                "art": "Wechseldatenträger" if art == 2 else "Festplatte",
-                "gesamt": platz.total, "frei": platz.free, "system": buchstabe == system})
+            fs = g.get("fstype") or e.get("fstype") or ""
+            ergebnis.setdefault(kennung, {
+                "wurzel": ziel, "kurz": ziel, "id": kennung, "dateisystem": fs,
+                "name": e.get("label") or g.get("label") or ("System" if ziel == "/" else "Datenträger"),
+                "art": "USB" if g.get("tran") == "usb" or g.get("rm") else "Festplatte",
+                "gesamt": platz.total, "frei": platz.free, "system": ziel == "/"})
+        return list(ergebnis.values())
+
+    def unbenutzt(self):
+        """Angeschlossene, aber nicht eingebundene Datentraeger."""
+        return [{"id": g["uuid"], "name": g.get("label") or "Datenträger", "geraet": g["path"],
+                 "dateisystem": g["fstype"], "gesamt": int(g.get("size") or 0)}
+                for g in self._geraete()
+                if g.get("uuid") and g.get("fstype") in EINBINDBAR and not g.get("mountpoint")
+                and g.get("type") in ("part", "disk")]
+
+    def einbinden(self, kennung):
+        g = next((g for g in self.unbenutzt() if g["id"] == kennung), None)
+        if g is None:
+            return
+        ziel = os.path.join(EINHAENGEN, "".join(z for z in kennung if z.isalnum() or z == "-"))
+        os.makedirs(ziel, exist_ok=True)
+        optionen = "nosuid,nodev"
+        if g["dateisystem"] not in POSIX:  # ohne Linux-Dateirechte: Besitzer beim Einbinden setzen
+            k = pwd.getpwnam(DATEIKONTO)
+            optionen += f",uid={k.pw_uid},gid={k.pw_gid},umask=007"
+        lauf("mount", "-o", optionen, g["geraet"], ziel)
+
+    def aufraeumen(self):
+        """Haengengebliebene Einbindungen abgezogener Datentraeger loesen."""
+        try:
+            zeilen = Path("/proc/self/mounts").read_text().splitlines()
+        except OSError:
+            return
+        for zeile in zeilen:
+            quelle, ziel = zeile.split()[:2]
+            if ziel.startswith(EINHAENGEN + "/") and not os.path.exists(quelle):
+                lauf("umount", "-l", ziel, pruefen=False)
+
+    # ----- Vorbereitung -----
+    def vorbereiten(self):
+        if not shutil.which("smbd"):
+            raise NasFehler("Samba fehlt. Bitte zuerst  sudo ./install.sh  ausführen.")
+        try:
+            grp.getgrnam(GRUPPE)
+        except KeyError:
+            lauf("groupadd", "--system", GRUPPE)
+        try:
+            pwd.getpwnam(DATEIKONTO)
+        except KeyError:
+            lauf("useradd", "--system", "-M", "-U", "-s", "/usr/sbin/nologin", DATEIKONTO)
+        self._schreiben(self._freigaben())
+        conf = Path(SMB_CONF)
+        inhalt = conf.read_text() if conf.is_file() else "[global]\n"
+        zeile = f"include = {NAS_CONF}"
+        if zeile not in inhalt:
+            conf.write_text(inhalt.rstrip("\n") + f"\n\n# {MARKE}\n{zeile}\n")
+            self._neu_laden()
+
+    def _schreiben(self, freigaben):
+        kopf = (f"# Von {MARKE} erzeugt - Aenderungen werden ueberschrieben\n[global]\n"
+                "   server min protocol = SMB2\n   map to guest = never\n"
+                "   multicast dns register = no\n\n[homes]\n   available = no\n\n")
+        neu = Path(NAS_CONF + ".neu")
+        neu.write_text(kopf + "\n".join(abschnitt(n, f) for n, f in sorted(freigaben.items())))
+        neu.chmod(0o644)
+        os.replace(neu, NAS_CONF)
+        self.stand.write_text(json.dumps(freigaben, ensure_ascii=False), encoding="utf-8")
+
+    def _neu_laden(self):
+        lauf("smbcontrol", "all", "reload-config", pruefen=False)
+
+    # ----- Stand -----
+    def _konten(self):
+        gid = grp.getgrnam(GRUPPE).gr_gid
+        return [k.pw_name for k in pwd.getpwall() if k.pw_gid == gid]
+
+    def _samba(self):
+        """Name -> aktiv, fuer alle Konten in der Samba-Datenbank."""
+        ergebnis = {}
+        for zeile in lauf("pdbedit", "-L", "-w").stdout.splitlines():
+            teile = zeile.split(":")
+            if len(teile) > 4:
+                ergebnis[teile[0]] = "D" not in teile[4]
         return ergebnis
 
-    def vorbereiten(self):
-        powershell("vorbereiten")
+    def _sitzungen(self):
+        try:
+            d = json.loads(lauf("smbstatus", "--json", pruefen=False).stdout)
+        except ValueError:
+            return []
+        offen = {}
+        for datei in d.get("open_files", {}).values():
+            for o in datei.get("opens", {}).values():
+                pid = str(o.get("server_id", {}).get("pid"))
+                offen[pid] = offen.get(pid, 0) + 1
+        ergebnis = []
+        for s in d.get("sessions", {}).values():
+            pid = str(s.get("server_id", {}).get("pid"))
+            ergebnis.append({"benutzer": s.get("username", "?"), "rechner": s.get("remote_machine", "?"),
+                             "dateien": offen.get(pid, 0), "pid": pid})
+        return ergebnis
 
     def status(self):
-        d = json.loads(powershell("status") or "{}")
-        return {k: d.get(k) or [] for k in ("benutzer", "freigaben", "sitzungen", "netze")}
+        samba = self._samba()
+        return {"benutzer": [{"name": n, "aktiv": samba[n]} for n in self._konten() if n in samba],
+                "freigaben": [{"name": n, "pfad": f["pfad"], "rechte": f["rechte"]}
+                              for n, f in self._freigaben().items()],
+                "sitzungen": self._sitzungen()}
+
+    # ----- Benutzer -----
+    def _pruefe(self, name):
+        if name not in self._konten():
+            raise NasFehler(f"Kein Benutzer dieses NAS: {name}")
+
+    def _trennen(self, name):
+        for s in self._sitzungen():
+            if s["benutzer"] == name:
+                lauf("smbcontrol", s["pid"], "shutdown", pruefen=False)
 
     def benutzer_setzen(self, name, kennwort):
-        powershell("benutzer_setzen", {"name": name, "kennwort": kennwort})
+        try:
+            pwd.getpwnam(name)
+        except KeyError:
+            lauf("useradd", "-M", "-N", "-g", GRUPPE, "-s", "/usr/sbin/nologin", name)
+        else:
+            if name not in self._konten():
+                raise NasFehler(f"Der Name „{name}“ ist auf diesem System bereits vergeben.")
+        lauf("smbpasswd", "-s", "-a", name, eingabe=f"{kennwort}\n{kennwort}\n")
+        self._trennen(name)
 
     def benutzer_aktiv(self, name, aktiv):
-        powershell("benutzer_aktiv", {"name": name, "aktiv": aktiv})
+        self._pruefe(name)
+        lauf("smbpasswd", "-e" if aktiv else "-d", name)
+        if not aktiv:
+            self._trennen(name)
 
     def benutzer_weg(self, name):
-        powershell("benutzer_weg", {"name": name})
-
-    def freigabe_setzen(self, name, pfad, lesen, schreiben, ntfs):
-        powershell("freigabe_setzen", {"name": name, "pfad": pfad, "lesen": lesen,
-                                       "schreiben": schreiben, "ntfs": ntfs})
-
-    def freigabe_weg(self, name, pfad, ntfs):
-        powershell("freigabe_weg", {"name": name, "pfad": pfad, "ntfs": ntfs})
-
-    def netzwerk(self, port):
-        powershell("netzwerk", {"port": port})
-
-    def autostart(self, setzen=None):
-        def aufruf(*a):
-            return subprocess.run(["schtasks", *a], capture_output=True, creationflags=KEIN_FENSTER)
-        if setzen is True:
-            if not getattr(sys, "frozen", False):
-                raise NasFehler("Autostart geht nur mit der fertigen exe.")
-            p = aufruf("/Create", "/F", "/TN", MARKE, "/SC", "ONLOGON", "/RL", "HIGHEST",
-                       "/TR", f'"{sys.executable}" --kein-browser')
-            if p.returncode:
-                raise NasFehler("Autostart konnte nicht eingerichtet werden.")
-        elif setzen is False:
-            aufruf("/Delete", "/F", "/TN", MARKE)
-        return aufruf("/Query", "/TN", MARKE).returncode == 0
-
-    def alten_autostart_entfernen(self):
-        """v2 nutzte den Run-Schluessel; mit Adminrechten startet das so nicht mehr."""
-        import winreg
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                                r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
-                                winreg.KEY_SET_VALUE) as k:
-                winreg.DeleteValue(k, MARKE)
-        except OSError:
-            pass
+            pwd.getpwnam(name)
+        except KeyError:
+            return
+        self._pruefe(name)
+        self._trennen(name)
+        freigaben = self._freigaben()
+        for f in freigaben.values():
+            f["rechte"].pop(name, None)
+        self._schreiben(freigaben)
+        self._neu_laden()
+        lauf("smbpasswd", "-x", name, pruefen=False)
+        lauf("userdel", name)
 
-    def schuetzen(self, ordner):
-        """Konfiguration nur fuer Administratoren und System (sprachunabhaengige SIDs)."""
-        subprocess.run(["icacls", str(ordner), "/inheritance:r", "/grant:r",
-                        "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"],
-                       capture_output=True, creationflags=KEIN_FENSTER)
+    # ----- Freigaben -----
+    def _dateirechte(self, pfad, dateisystem):
+        """Gibt dem Dateikonto Zugriff; liefert das Konto, als das Samba arbeitet."""
+        besitzer = os.stat(pfad).st_uid
+        try:
+            besitzer = pwd.getpwuid(besitzer).pw_name
+        except KeyError:
+            besitzer = "root"
+        if dateisystem not in POSIX:
+            return besitzer  # z. B. NTFS/exFAT: dort zaehlt der Besitzer der Einbindung
+        regeln = f"u:{DATEIKONTO}:rwX,d:u:{DATEIKONTO}:rwX"
+        if besitzer not in ("root", DATEIKONTO):
+            regeln += f",d:u:{besitzer}:rwX"  # bisheriger Besitzer behaelt Zugriff
+        lauf("setfacl", "-R", "-P", "-m", regeln, pfad)
+        for eltern in Path(pfad).parents:  # nur durchgehen, nicht lesen
+            if not eltern.stat().st_mode & 0o001:
+                lauf("setfacl", "-m", f"u:{DATEIKONTO}:x", str(eltern))
+        return DATEIKONTO
+
+    def freigabe_setzen(self, name, pfad, lesen, schreiben, dateisystem):
+        freigaben = self._freigaben()
+        if name not in freigaben:
+            vorhanden = lauf("testparm", "-s", SMB_CONF, pruefen=False).stdout.lower()
+            if f"[{name.lower()}]" in vorhanden.splitlines():
+                raise NasFehler(f"Eine fremde Freigabe heißt bereits „{name}“.")
+        alt = freigaben.get(name)
+        konto = alt["konto"] if alt and alt["pfad"] == pfad else self._dateirechte(pfad, dateisystem)
+        freigaben[name] = {"pfad": pfad, "konto": konto, "dateisystem": dateisystem,
+                           "rechte": {n: "lesen" for n in lesen} | {n: "schreiben" for n in schreiben}}
+        self._schreiben(freigaben)
+        self._neu_laden()
+        lauf("smbcontrol", "all", "close-share", name, pruefen=False)  # neue Rechte sofort
+
+    def freigabe_weg(self, name, pfad):
+        freigaben = self._freigaben()
+        f = freigaben.pop(name, None)
+        if f is None:
+            return
+        self._schreiben(freigaben)
+        self._neu_laden()
+        lauf("smbcontrol", "all", "close-share", name, pruefen=False)
+        if pfad and f["dateisystem"] in POSIX and os.path.isdir(pfad):
+            lauf("setfacl", "-R", "-P", "-x", f"u:{DATEIKONTO},d:u:{DATEIKONTO}", pfad, pruefen=False)
 
 
 class Nachbildung:
-    """Windows aus normalen Ordnern nachgebildet - fuer Demo, Tests und Selbsttest."""
+    """Linux aus normalen Ordnern nachgebildet - fuer Demo, Tests und Selbsttest."""
 
     demo = True
     GB = 1000 ** 3
 
     def __init__(self, basis):
         self.platten = []
-        for kurz, name, kennung, fs, art, gesamt, frei, system in (
-                ("C:", "System", "1A2B3C4D", "NTFS", "Festplatte", 512, 210, True),
-                ("D:", "Daten", "5E6F7081", "NTFS", "Festplatte", 4000, 2650, False),
-                ("E:", "USB-Archiv", "92A3B4C5", "exFAT", "Wechseldatenträger", 2000, 480, False)):
-            wurzel = os.path.join(basis, kurz[0]) + os.sep
+        for ordner, kurz, name, kennung, fs, art, gesamt, frei, system in (
+                ("s", "/", "System", "1a2b-system", "ext4", "Festplatte", 128, 90, True),
+                ("d", "/srv/nas-laufwerke/daten", "Daten", "5e6f-daten", "ext4", "USB", 4000, 2650, False),
+                ("e", "/media/usb-archiv", "USB-Archiv", "92a3-archiv", "exfat", "USB", 2000, 480, False)):
+            wurzel = os.path.join(basis, ordner)
             os.makedirs(wurzel, exist_ok=True)
             self.platten.append({"wurzel": wurzel, "kurz": kurz, "name": name, "id": kennung,
                                  "dateisystem": fs, "art": art, "gesamt": gesamt * self.GB,
                                  "frei": frei * self.GB, "system": system})
         self.konten, self.freigaben, self.sitzungen = {}, {}, []
-        self.auto = False
+        self.neu = [{"id": "77aa-neu", "name": "Backup", "geraet": "/dev/sdc1",
+                     "dateisystem": "ntfs", "gesamt": 1000 * self.GB}]
+        self.basis = basis
 
     def laufwerke(self):
         return [dict(p) for p in self.platten]
+
+    def unbenutzt(self):
+        return list(self.neu)
+
+    def einbinden(self, kennung):
+        for g in [g for g in self.neu if g["id"] == kennung]:
+            wurzel = os.path.join(self.basis, "n")
+            os.makedirs(wurzel, exist_ok=True)
+            self.platten.append({**g, "wurzel": wurzel, "kurz": "/srv/nas-laufwerke/backup",
+                                 "art": "USB", "frei": g["gesamt"], "system": False})
+            self.neu.remove(g)
+
+    def aufraeumen(self):
+        pass
 
     def vorbereiten(self):
         pass
@@ -296,7 +339,7 @@ class Nachbildung:
     def status(self):
         return {"benutzer": [{"name": n, "aktiv": a} for n, a in self.konten.items()],
                 "freigaben": [{"name": n, **f} for n, f in self.freigaben.items()],
-                "sitzungen": list(self.sitzungen), "netze": [{"name": "Heimnetz", "art": "Private"}]}
+                "sitzungen": list(self.sitzungen)}
 
     def benutzer_setzen(self, name, kennwort):
         self.konten.setdefault(name, True)
@@ -309,17 +352,9 @@ class Nachbildung:
         for f in self.freigaben.values():
             f["rechte"].pop(name, None)
 
-    def freigabe_setzen(self, name, pfad, lesen, schreiben, ntfs):
+    def freigabe_setzen(self, name, pfad, lesen, schreiben, dateisystem):
         rechte = {n: "lesen" for n in lesen} | {n: "schreiben" for n in schreiben}
         self.freigaben[name] = {"pfad": pfad, "rechte": rechte}
 
-    def freigabe_weg(self, name, pfad, ntfs):
+    def freigabe_weg(self, name, pfad):
         self.freigaben.pop(name, None)
-
-    def netzwerk(self, port):
-        pass
-
-    def autostart(self, setzen=None):
-        if setzen is not None:
-            self.auto = setzen
-        return self.auto

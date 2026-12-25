@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.0.0
+- Läuft auf Linux mit Samba, ohne Windows, ohne exe und ohne GitHub Actions
+- Installation mit `sudo ./install.sh`, Start als systemd-Dienst
+- USB-Laufwerke auf der Weboberfläche einbinden
+
 ## v3.0.0
 - Echte SMB-Freigaben wie bei einem NAS, WebDAV entfernt
 - Benutzer nur im Programm verwaltet, Systemkonten im Hintergrund

@@ -1,7 +1,6 @@
 """Verwaltungsoberflaeche und JSON-Schnittstelle (nur Standardbibliothek)."""
 
 import json
-import os
 import secrets
 import socket
 import threading
@@ -40,8 +39,7 @@ def lan_ip():
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    # Unter Windows wuerde SO_REUSEADDR einen belegten Port still mitbenutzen.
-    allow_reuse_address = os.name != "nt"
+    allow_reuse_address = True
 
     def __init__(self, adresse, nas, web_ordner):
         self.nas, self.web = nas, Path(web_ordner)
@@ -111,8 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 daten = nas.uebersicht()
                 demo = nas.system.demo
                 daten.update(rechner="NAS-PC" if demo else socket.gethostname(),
-                             ip="192.168.200.10" if demo else lan_ip(),
-                             autostart=nas.system.autostart())
+                             ip="192.168.200.10" if demo else lan_ip())
                 return self.antwort(200, daten)
             except (NasFehler, OSError) as exc:
                 return self.antwort(500, {"fehler": str(exc)})
@@ -188,8 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/freigabe/rechte": lambda: nas.freigabe_speichern(
                 d["name"], d["laufwerk"], d["ordner"], d["rechte"]),
             "/api/freigabe/weg": lambda: nas.freigabe_weg(d["name"]),
-            "/api/netzwerk": lambda: nas.system.netzwerk(server.server_address[1]),
-            "/api/autostart": lambda: nas.system.autostart(bool(d["an"])),
+            "/api/laufwerk/einbinden": lambda: nas.einbinden(d["id"]),
         }
         if pfad not in aktionen:
             return self.antwort(404, {"fehler": "Nicht gefunden."})
