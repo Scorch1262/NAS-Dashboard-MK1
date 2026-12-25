@@ -63,6 +63,8 @@ async function start() {
   $("a-titel").textContent = neu ? "Erste Einrichtung" : "Anmelden";
   $("a-text").textContent = !neu ? "" : sitzung.lokal
     ? "Lege das Kennwort für diese Verwaltungsseite fest (mindestens 8 Zeichen)."
+    : sitzung.windows
+    ? "Die erste Einrichtung geht nur direkt am NAS-Rechner: dort http://127.0.0.1 mit dem angezeigten Port öffnen."
     : "Noch kein Verwaltungskennwort: auf dem NAS  sudo nas-dashboard --kennwort  ausführen.";
   $("a-zwei").hidden = !neu;
   $("a-knopf").textContent = neu ? "Kennwort festlegen" : "Anmelden";
@@ -98,13 +100,13 @@ function zeichneLaufwerke() {
     svg.append(r);
     const meine = daten.freigaben.filter(f => f.laufwerk === p.id).map(f => f.name);
     return el("div", {class: "panel"},
-      el("div", {class: "kopf"}, el("h2", {}, p.name),
+      el("div", {class: "kopf"}, el("h2", {}, daten.system === "windows" ? p.kurz + " " + p.name : p.name),
         el("span", {class: "badge " + (meine.length ? "ok" : "")}, meine.length + (meine.length === 1 ? " Freigabe" : " Freigaben"))),
       el("div", {class: "gross"}, groesse(p.frei) + " frei"),
       el("div", {class: "balken"}, svg),
       el("div", {class: "klein"}, anteil + " % von " + groesse(p.gesamt) + " belegt"),
-      el("div", {class: "klein"}, [p.art, p.dateisystem, p.system ? "Systemlaufwerk" : null].filter(Boolean).join(" · ")),
-      el("div", {class: "klein"}, p.kurz),
+      el("div", {class: "klein"}, [p.art, p.dateisystem, p.system ? (daten.system === "windows" ? "Windows-Laufwerk" : "Systemlaufwerk") : null].filter(Boolean).join(" · ")),
+      daten.system === "linux" ? el("div", {class: "klein"}, p.kurz) : null,
       meine.length ? el("div", {class: "pfad"}, meine.join(", ")) : null);
   }));
   $("neu-panel").hidden = !daten.unbenutzt.length;
@@ -155,14 +157,19 @@ function zeichneBenutzer() {
 /* auchFormulare=false (Zeitgeber): offene Eingaben nicht überschreiben */
 async function laden(auchFormulare) {
   daten = await api("api/daten");
+  const offen = daten.netze.filter(n => n.art === "Public").map(n => n.name);
+  $("banner").hidden = !offen.length;
+  $("banner").textContent = "Das Netzwerk „" + offen.join(", ") + "“ ist als öffentlich eingestuft. Damit andere Geräte zugreifen können, in den Windows-Netzwerkeinstellungen auf „Privat“ stellen (nur im eigenen Netz).";
   $("uhr").textContent = daten.rechner + " · " + daten.ip;
   zeichneLaufwerke();
   if (!auchFormulare) return;
   zeichneFreigaben();
   zeichneBenutzer();
+  document.querySelectorAll(".nur-windows").forEach(e => e.hidden = daten.system !== "windows");
+  $("autostart").checked = daten.autostart;
   const wahl = $("n-laufwerk").value;
   $("n-laufwerk").replaceChildren(...daten.laufwerke.map(p =>
-    el("option", {value: p.id}, p.name + " (" + p.kurz + ")")));
+    el("option", {value: p.id}, daten.system === "windows" ? p.kurz + " " + p.name : p.name + " (" + p.kurz + ")")));
   const vorgabe = daten.laufwerke.find(p => p.id === wahl) || daten.laufwerke.find(p => !p.system) || daten.laufwerke[0];
   if (vorgabe) $("n-laufwerk").value = vorgabe.id;
   rechteTabelle($("n-rechte"), rechteLesen($("n-rechte")));
@@ -207,6 +214,9 @@ $("f-admin").addEventListener("submit", async e => {
   if (await tun("api/admin", {alt: $("p-alt").value, neu: $("p-neu").value}, "Kennwort geändert.")) e.target.reset();
 });
 $("abmelden").addEventListener("click", async () => { await api("api/abmelden", {}); melden(""); start(); });
+$("netz").addEventListener("click", () => tun("api/netzwerk", {}, "Netzwerkzugriff eingerichtet."));
+$("autostart").addEventListener("change", e => tun("api/autostart", {an: e.target.checked}, "Autostart gespeichert.")
+  .then(ok => { if (!ok) e.target.checked = !e.target.checked; }));
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
   tab = b.dataset.tab;
   melden("");

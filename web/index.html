@@ -80,6 +80,16 @@
   </section>
 
   <section id="einstellungen" hidden>
+    <div class="panel nur-windows" hidden>
+      <h2>Netzwerk</h2>
+      <p class="steps">Aktiviert den Windows-Dateiserver und die Netzwerkerkennung und öffnet die Firewall für SMB, Bonjour und diese Webseite, nur in <b>privaten Netzen</b> und Domänen.</p>
+      <div class="acts"><button class="btn pri" id="netz">Netzwerkzugriff einrichten</button></div>
+    </div>
+    <div class="panel nur-windows" hidden>
+      <h2>Autostart</h2>
+      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden mit Adminrechten starten</label>
+      <p class="hinweis">Die Freigaben bleiben auch ohne laufendes Programm erreichbar. Für diese Webseite und umgesteckte Laufwerke muss es laufen. Lege die exe vorher unter <b>C:\Program Files</b> ab.</p>
+    </div>
     <form class="panel" id="f-admin">
       <h2>Verwaltungskennwort ändern</h2>
       <div class="f">

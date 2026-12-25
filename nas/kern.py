@@ -1,4 +1,4 @@
-"""Regeln des NAS: Benutzer, Ordner-Freigaben, Konfiguration und Abgleich mit Samba."""
+"""Regeln des NAS: Benutzer, Ordner-Freigaben, Konfiguration und Abgleich mit dem System (Windows oder Linux)."""
 
 import hashlib
 import hmac
@@ -11,13 +11,16 @@ from pathlib import Path
 
 from .fehler import NasFehler
 
-NAME_BENUTZER = re.compile(r"[a-z][a-z0-9_-]{0,19}")
+NAME_LINUX = re.compile(r"[a-z][a-z0-9_-]{0,19}")
+NAME_WINDOWS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,19}")
 NAME_FREIGABE = re.compile(r"[A-Za-z0-9ÄÖÜäöüß][A-Za-z0-9ÄÖÜäöüß _-]{0,39}")
 RECHTE = ("lesen", "schreiben")
 RESERVIERT = {"admin$", "ipc$", "print$", "netlogon", "sysvol", "global", "homes", "printers"}
 VERGEBEN = {"root", "nas-daten", "nas-benutzer"}
 RUNDEN = 300_000
-# Auf dem Systemlaufwerk sind nur Ordner unterhalb dieser Orte erlaubt
+# Windows: auf dem Systemlaufwerk gesperrt (klein geschrieben)
+GESPERRT = {"windows", "program files", "program files (x86)", "programdata", "recovery", "boot"}
+# Linux: auf dem Systemlaufwerk sind nur Ordner unterhalb dieser Orte erlaubt
 ERLAUBT = {"srv": 2, "mnt": 2, "media": 2, "data": 2, "home": 3}
 IMMER_GESPERRT = {"lost+found", "$recycle.bin", "system volume information"}
 
@@ -42,28 +45,36 @@ def text(wert, feld, maximal=260):
     return wert
 
 
-def liegt_in(pfad, ordner):
-    """Liegt pfad in ordner (oder ist er es)?"""
+def liegt_in(pfad, ordner, egal=False):
+    """Liegt pfad in ordner (oder ist er es)? egal: Gross/Klein wie unter Windows ignorieren."""
     a = os.path.normpath(pfad).rstrip(os.sep) + os.sep
     b = os.path.normpath(ordner).rstrip(os.sep) + os.sep
+    if egal:
+        a, b = a.lower(), b.lower()
     return a.startswith(b)
 
 
 def ordner_teile(ordner):
     teile = [t for t in text(ordner, "Ordner").replace("\\", "/").strip().split("/") if t]
     for t in teile:
-        if t in (".", "..") or any(z in t for z in ':*?"<>|%') or t != t.rstrip(" ."):
+        if t in (".", "..") or any(z in t for z in ':*?"<>|') or t != t.rstrip(" ."):
             raise NasFehler("Der Ordner enthält ungültige Zeichen.")
     return teile
 
 
-def pruefe_ort(platte, teile):
+def pruefe_ort(platte, teile, windows):
     """Nur einzelne Ordner: nie ein ganzes Laufwerk, keine Systemordner."""
     if not teile:
         raise NasFehler("Ganze Laufwerke können nicht freigegeben werden. Bitte einen Ordner wählen.")
     if teile[0].lower() in IMMER_GESPERRT:
         raise NasFehler("Dieser Systemordner kann nicht freigegeben werden.")
-    if platte["system"]:
+    if not windows and any("%" in t for t in teile):
+        raise NasFehler("Der Ordner enthält ungültige Zeichen.")
+    if platte["system"] and windows:
+        klein = [t.lower() for t in teile]
+        if klein[0] in GESPERRT or "appdata" in klein or (klein[0] == "users" and len(klein) < 3):
+            raise NasFehler("Windows-, Programm- und ganze Benutzerordner sind gesperrt.")
+    elif platte["system"]:
         if len(teile) < ERLAUBT.get(teile[0], 99) or teile[:2] == ["srv", "nas-laufwerke"] \
                 or any(t.startswith(".") for t in teile):
             raise NasFehler("Auf dem Systemlaufwerk gehen nur Ordner unter /srv, /mnt, /media, "
@@ -73,17 +84,35 @@ def pruefe_ort(platte, teile):
 class Nas:
     def __init__(self, system, ordner, programmordner):
         self.system = system
+        self.windows = system.windows
         self.programmordner = os.path.realpath(programmordner)
         self.datei = Path(ordner) / "config.json"
         self.sperre = threading.RLock()
-        self.konfig = {"version": 4, "admin": "", "benutzer": {}, "freigaben": {}, "einbinden": []}
+        self.konfig = {"version": 4, "admin": "", "benutzer": {}, "freigaben": {}, "einbinden": [], "entfernen": []}
         self.meldungen = {}  # Freigabe -> Grund, warum sie nicht aktiv ist
         if self.datei.is_file():
             try:
                 alt = json.loads(self.datei.read_text(encoding="utf-8"))
-                self.konfig.update(alt)
-            except (ValueError, OSError, TypeError) as exc:
+                self.konfig.update(self._uebernehmen(alt))
+            except (ValueError, OSError, TypeError, AttributeError, KeyError) as exc:
                 raise NasFehler(f"{self.datei} ist nicht lesbar: {exc}") from None
+
+    @staticmethod
+    def _uebernehmen(alt):
+        """Aeltere Versionen: v1 (Windows-Konten) und v2 (WebDAV-Benutzer)."""
+        version = alt.get("version", 1)
+        if version >= 3:
+            return alt
+        freigaben, entfernen = {}, []
+        for n, f in alt.get("freigaben", {}).items():
+            ordner = f["ordner"].replace("\\", "/")
+            if ordner:
+                freigaben[n] = {"laufwerk": f["laufwerk"], "ordner": ordner, "rechte": f["rechte"]}
+            else:
+                entfernen.append(n)  # ganze Laufwerke sind nicht mehr erlaubt
+        benutzer = {n: {"aktiv": b["aktiv"]} for n, b in alt.get("benutzer", {}).items()}
+        return {"version": 3, "admin": alt.get("admin", ""), "benutzer": benutzer,
+                "freigaben": freigaben, "entfernen": entfernen}
 
     def speichern(self):
         neu = self.datei.with_suffix(".neu")
@@ -116,12 +145,17 @@ class Nas:
         return {b["name"]: b["aktiv"] for b in self.system.status()["benutzer"]}
 
     def benutzer_neu(self, name, kennwort):
-        name = text(name, "Benutzername", 20).lower()
-        if not NAME_BENUTZER.fullmatch(name) or name in VERGEBEN:
-            raise NasFehler("Benutzername: 1–20 Zeichen (a–z, 0–9, Minus, Unterstrich), Buchstabe zuerst.")
+        name = text(name, "Benutzername", 20)
+        if self.windows:
+            if not NAME_WINDOWS.fullmatch(name) or name.endswith("."):
+                raise NasFehler("Benutzername: 1–20 Zeichen (A–Z, 0–9, Punkt, Minus, Unterstrich).")
+        else:
+            name = name.lower()
+            if not NAME_LINUX.fullmatch(name) or name in VERGEBEN:
+                raise NasFehler("Benutzername: 1–20 Zeichen (a–z, 0–9, Minus, Unterstrich), Buchstabe zuerst.")
         kennwort = self._kennwort(kennwort)
         with self.sperre:
-            if name in self.konfig["benutzer"]:
+            if name.lower() in (n.lower() for n in self.konfig["benutzer"]):
                 raise NasFehler("Diesen Benutzer gibt es bereits.")
             self.system.benutzer_setzen(name, kennwort)
             self.konfig["benutzer"][name] = {"aktiv": True}
@@ -162,19 +196,20 @@ class Nas:
 
     def _pfad(self, platte, teile):
         """Echter Pfad, erneut geprueft (Verknuepfungen koennten woanders hinzeigen)."""
-        pruefe_ort(platte, teile)
+        pruefe_ort(platte, teile, self.windows)
         wurzel = os.path.realpath(platte["wurzel"])
         ziel = os.path.join(platte["wurzel"], *teile)
         echt = os.path.realpath(ziel)
         teil = echt
-        while liegt_in(teil, wurzel) and teil != wurzel:
+        while not self.windows and liegt_in(teil, wurzel) and teil != wurzel:
             if os.path.ismount(teil):
                 raise NasFehler("Dort ist ein anderes Laufwerk eingebunden.")
             teil = os.path.dirname(teil)
-        if not liegt_in(echt, wurzel):
+        if not liegt_in(echt, wurzel, self.windows):
             raise NasFehler("Der Ordner verweist auf ein anderes Laufwerk.")
-        pruefe_ort(platte, ordner_teile(os.path.relpath(echt, wurzel)) if echt != wurzel else [])
-        if liegt_in(echt, self.programmordner) or liegt_in(self.programmordner, echt):
+        pruefe_ort(platte, ordner_teile(os.path.relpath(echt, wurzel).replace(os.sep, "/"))
+                   if os.path.normcase(echt) != os.path.normcase(wurzel) else [], self.windows)
+        if liegt_in(echt, self.programmordner, self.windows) or liegt_in(self.programmordner, echt, self.windows):
             raise NasFehler("Der Ordner überschneidet sich mit dem Programmordner des NAS.")
         return echt
 
@@ -191,7 +226,8 @@ class Nas:
                         continue
                     if e.name.lower() in IMMER_GESPERRT:
                         continue
-                    if platte["system"] and not teile and e.name not in ERLAUBT:
+                    if platte["system"] and not teile and (e.name.lower() in GESPERRT if self.windows
+                                                          else e.name not in ERLAUBT):
                         continue
                     namen.append(e.name)
         except OSError:
@@ -212,13 +248,13 @@ class Nas:
                     raise NasFehler("Diese Freigabe gibt es bereits.")
                 platte = self._laufwerk(text(kennung, "Laufwerk", 16))
                 teile = ordner_teile(ordner)
-                pruefe_ort(platte, teile)
+                pruefe_ort(platte, teile, self.windows)
                 pfad = os.path.join(platte["wurzel"], *teile)
                 for anderer, f in alle.items():
                     if f["laufwerk"] != platte["id"]:
                         continue
                     anderer_pfad = os.path.join(platte["wurzel"], *f["ordner"].split("/"))
-                    if liegt_in(pfad, anderer_pfad) or liegt_in(anderer_pfad, pfad):
+                    if liegt_in(pfad, anderer_pfad, self.windows) or liegt_in(anderer_pfad, pfad, self.windows):
                         raise NasFehler(f"Der Ordner überschneidet sich mit der Freigabe „{anderer}“.")
                 self._pfad(platte, teile)  # vor dem Anlegen pruefen
                 os.makedirs(pfad, exist_ok=True)
@@ -283,7 +319,10 @@ class Nas:
             stand = self.system.status()
             konten = {b["name"]: b["aktiv"] for b in stand["benutzer"]}
             aktiv = {f["name"]: f for f in stand["freigaben"]}
-            geaendert = False
+            geaendert = bool(self.konfig["entfernen"])
+            for name in self.konfig["entfernen"]:
+                self.system.freigabe_weg(name, "")
+            self.konfig["entfernen"] = []
 
             for name, an in konten.items():
                 if name not in self.konfig["benutzer"]:  # Konto ohne Eintrag, z. B. neue Konfiguration
@@ -307,7 +346,7 @@ class Nas:
                             self.system.freigabe_weg(name, "")
                         raise NasFehler("Ordner fehlt")
                     soll = {n: r for n, r in f["rechte"].items() if n in konten}
-                    if not ist or ist["pfad"] != pfad \
+                    if not ist or os.path.normcase(ist["pfad"]) != os.path.normcase(pfad) \
                             or ist["rechte"] != soll:
                         self._setzen(name, f, platte, konten)
                     self.meldungen.pop(name, None)
@@ -326,7 +365,10 @@ class Nas:
             freigaben = []
             for name, f in sorted(self.konfig["freigaben"].items(), key=lambda x: x[0].lower()):
                 platte = nach_id.get(f["laufwerk"])
-                anzeige = os.path.join(platte["kurz"] if platte else "?", f["ordner"])
+                if self.windows:
+                    anzeige = (platte["kurz"] if platte else "?:") + "\\" + f["ordner"].replace("/", "\\")
+                else:
+                    anzeige = os.path.join(platte["kurz"] if platte else "?", f["ordner"])
                 freigaben.append({"name": name, **f, "anzeige": anzeige,
                                   "aktiv": name in aktiv and bool(platte),
                                   "meldung": self.meldungen.get(name, "")})
@@ -334,4 +376,4 @@ class Nas:
                 "laufwerke": platten, "freigaben": freigaben, "unbenutzt": self.system.unbenutzt(),
                 "benutzer": [{"name": n, "aktiv": b["aktiv"], "konto": n in konten} for n, b in
                              sorted(self.konfig["benutzer"].items(), key=lambda x: x[0].lower())],
-                "sitzungen": stand["sitzungen"]}
+                "sitzungen": stand["sitzungen"], "netze": stand.get("netze", [])}

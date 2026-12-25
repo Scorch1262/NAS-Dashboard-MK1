@@ -1,5 +1,8 @@
 # Changelog
 
+## v4.1.0
+- Ein Programm für beide Systeme: Windows-exe (GitHub Actions) wieder dabei, Linux läuft direkt
+
 ## v4.0.0
 - Läuft auf Linux mit Samba, ohne Windows, ohne exe und ohne GitHub Actions
 - Installation mit `sudo ./install.sh`, Start als systemd-Dienst

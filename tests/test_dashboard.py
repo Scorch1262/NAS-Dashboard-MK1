@@ -10,23 +10,28 @@ from pathlib import Path
 import app
 from nas.fehler import NasFehler
 from nas.kern import Nas
-from nas.system import Nachbildung, abschnitt
+from nas.linux import abschnitt
+from nas.nachbildung import Nachbildung
 from nas.web import Server
 
 DATEN, SYSTEM = "5e6f-daten", "1a2b-system"
+WDATEN, WSYSTEM = "5E6F7081", "1A2B3C4D"
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 
 class Basis(unittest.TestCase):
+    windows = False
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = temp.name
-        self.system = Nachbildung(temp.name)
+        self.system = Nachbildung(temp.name, self.windows)
         self.nas = Nas(self.system, temp.name, os.path.join(temp.name, "programm"))
 
 
-class Kern(Basis):
+@unittest.skipIf(os.name == "nt", "Linux-Regeln werden unter Linux geprueft")
+class KernLinux(Basis):
     def neu(self, name, ordner, rechte=None, platte=DATEN):
         self.nas.freigabe_speichern(name, platte, ordner, rechte or {}, neu=True)
 
@@ -87,6 +92,85 @@ class Kern(Basis):
         f["rechte"] = {"anna": "lesen", "ben": "schreiben"}
         self.assertIn("valid users = anna ben\n", abschnitt("A", f))
         self.assertIn("write list = ben\n", abschnitt("A", f))
+
+
+class KernWindows(Basis):
+    windows = True
+
+    def neu(self, name, ordner, rechte=None, platte=WDATEN):
+        self.nas.freigabe_speichern(name, platte, ordner, rechte or {}, neu=True)
+
+    def test_keine_ganzen_laufwerke_und_systemordner(self):
+        for platte, ordner in ((WDATEN, ""), (WDATEN, "/"), (WDATEN, "\\"), (WDATEN, "a/../.."),
+                               (WDATEN, "$RECYCLE.BIN"), (WSYSTEM, "Windows"), (WSYSTEM, "Users"),
+                               (WSYSTEM, "Users/x"), (WSYSTEM, "Users/x/AppData/y")):
+            with self.assertRaises(NasFehler, msg=ordner):
+                self.neu("T", ordner, platte=platte)
+        self.neu("T", "Users/x/Bilder", platte=WSYSTEM)
+
+    def test_verknuepfung_auf_laufwerk_wird_abgelehnt(self):
+        wurzel = self.system.platten[1]["wurzel"]
+        try:
+            os.symlink(wurzel, os.path.join(wurzel, "alles"), target_is_directory=True)
+        except OSError:
+            self.skipTest("Verknuepfungen hier nicht moeglich")
+        with self.assertRaises(NasFehler):
+            self.neu("T", "alles")
+
+    def test_keine_ueberschneidung(self):
+        self.neu("A", "Daten/Eins")
+        for ordner in ("Daten", "daten/eins/unter"):
+            with self.assertRaises(NasFehler):
+                self.neu("B", ordner)
+        self.neu("C", "Daten/Einszwei")
+
+    def test_eigene_benutzer(self):
+        self.nas.benutzer_neu("anna", "kennwort123")
+        for name, kennwort in (("Anna", "kennwort123"), ("a b", "kennwort123"),
+                               ("ben", "kurz")):
+            with self.assertRaises(NasFehler):
+                self.nas.benutzer_neu(name, kennwort)
+        self.neu("A", "a", {"anna": "lesen", "fremd": "schreiben"})
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
+        self.nas.benutzer_aktiv("anna", False)
+        self.assertFalse(self.system.konten["anna"])
+        self.nas.benutzer_weg("anna")
+        self.assertEqual(self.nas.konfig["freigaben"]["A"]["rechte"], {})
+
+    def test_laufwerk_abgezogen(self):
+        self.neu("A", "a")
+        platte = self.system.platten.pop(1)
+        self.nas.abgleich()
+        self.assertNotIn("A", self.system.freigaben)
+        self.system.platten.append(platte)
+        self.nas.abgleich()
+        self.assertIn("A", self.system.freigaben)
+
+    def laden(self, inhalt):
+        Path(self.temp, "config.json").write_text(json.dumps(inhalt), encoding="utf-8")
+        return Nas(self.system, self.temp, os.path.join(self.temp, "programm"))
+
+    def test_uebernahme_aus_version_2(self):
+        nas = self.laden({"version": 2, "admin": "x:y", "benutzer": {"anna": {"digest": "abc", "aktiv": True}},
+                          "freigaben": {"A": {"laufwerk": WDATEN, "ordner": "a", "rechte": {"anna": "lesen"}}}})
+        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "a"))
+        nas.abgleich()
+        self.assertNotIn("digest", nas.konfig["benutzer"]["anna"])
+        self.assertFalse(nas.uebersicht()["benutzer"][0]["konto"])
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {})
+        nas.benutzer_kennwort("anna", "kennwort123")
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
+
+    def test_uebernahme_aus_version_1(self):
+        self.system.konten["anna"] = True
+        self.system.freigaben["Ganz"] = {"pfad": "D:", "rechte": {}}
+        nas = self.laden({"admin": "x:y", "freigaben": {
+            "Ganz": {"laufwerk": WDATEN, "ordner": "", "rechte": {}},
+            "Ordner": {"laufwerk": WDATEN, "ordner": "NAS\\x", "rechte": {"anna": "lesen"}}}})
+        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "NAS", "x"))
+        nas.abgleich()
+        self.assertEqual(list(self.system.freigaben), ["Ordner"])
+        self.assertIn("anna", nas.konfig["benutzer"])
 
 
 class Web(Basis):

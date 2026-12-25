@@ -1,6 +1,7 @@
 """Verwaltungsoberflaeche und JSON-Schnittstelle (nur Standardbibliothek)."""
 
 import json
+import os
 import secrets
 import socket
 import threading
@@ -39,7 +40,8 @@ def lan_ip():
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Unter Windows wuerde SO_REUSEADDR einen belegten Port still mitbenutzen.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, adresse, nas, web_ordner):
         self.nas, self.web = nas, Path(web_ordner)
@@ -99,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
         nas = self.server.nas
         if pfad == "/api/sitzung":
             return self.antwort(200, {
-                "app": APP_NAME, "version": APP_VERSION, "demo": nas.system.demo,
+                "app": APP_NAME, "version": APP_VERSION, "demo": nas.system.demo, "windows": nas.windows,
                 "eingerichtet": bool(nas.konfig["admin"]), "angemeldet": self.angemeldet(),
                 "lokal": self.lokal()})
         if pfad == "/api/daten":
@@ -109,7 +111,9 @@ class Handler(BaseHTTPRequestHandler):
                 daten = nas.uebersicht()
                 demo = nas.system.demo
                 daten.update(rechner="NAS-PC" if demo else socket.gethostname(),
-                             ip="192.168.200.10" if demo else lan_ip())
+                             ip="192.168.200.10" if demo else lan_ip(),
+                             system="windows" if nas.windows else "linux",
+                             autostart=nas.windows and nas.system.autostart())
                 return self.antwort(200, daten)
             except (NasFehler, OSError) as exc:
                 return self.antwort(500, {"fehler": str(exc)})
@@ -186,6 +190,11 @@ class Handler(BaseHTTPRequestHandler):
                 d["name"], d["laufwerk"], d["ordner"], d["rechte"]),
             "/api/freigabe/weg": lambda: nas.freigabe_weg(d["name"]),
             "/api/laufwerk/einbinden": lambda: nas.einbinden(d["id"]),
+        }
+        if nas.windows:
+            aktionen |= {
+                "/api/netzwerk": lambda: nas.system.netzwerk(server.server_address[1]),
+                "/api/autostart": lambda: nas.system.autostart(bool(d["an"])),
         }
         if pfad not in aktionen:
             return self.antwort(404, {"fehler": "Nicht gefunden."})

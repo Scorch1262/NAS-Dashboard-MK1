@@ -1,32 +1,45 @@
-# NAS-Dashboard-MK1 (v4.0.0)
+# NAS-Dashboard-MK1 (v4.1.0)
 
 <img src="web/icon-192.png" width="96" alt="Logo">
 
-Macht aus einem Linux-Rechner ein NAS mit SMB-Freigaben für Windows, Mac, iPad und iPhone. Benutzer und Ordner werden auf einer Webseite verwaltet.
+Macht aus einem Windows-PC oder Linux-Rechner ein NAS mit SMB-Freigaben für Windows, Mac, iPad und iPhone. Benutzer und Ordner werden auf einer Webseite verwaltet.
 
 ![Übersicht](docs/uebersicht.png)
 ![Freigaben](docs/freigaben.png)
 ![Benutzer](docs/benutzer.png)
 
-## Voraussetzungen
-Debian, Ubuntu oder Raspberry Pi OS mit systemd und Internet für die Installation. Windows, OpenWrt und andere Paketverwaltungen werden nicht unterstützt.
+## Windows
+1. Den entpackten Ordner nach `C:\Program Files\NAS-Dashboard-MK1` kopieren.
+2. `NAS-Dashboard-MK1.exe` starten und die Administratorabfrage bestätigen.
+3. Im Browser das Verwaltungskennwort festlegen (nur direkt an diesem PC).
+4. **Einstellungen → Netzwerkzugriff einrichten**. Das Windows-Netzwerk muss auf „Privat“ stehen.
+5. Unter **Benutzer** Konten anlegen, unter **Freigaben** Ordner freigeben.
+6. Optional **Autostart** aktivieren.
 
-## Installieren
+**exe bauen:** Inhalt dieser ZIP in ein GitHub-Repo legen und auf `main` pushen. Die fertige ZIP liegt unter **Actions → Lauf → Artifacts**, ein Tag `v4.1.0` erzeugt ein Release. Benutzer sind versteckte Windows-Konten (Gruppe `NAS-Benutzer`), die nur das Programm verwaltet.
+
+## Linux
+Läuft direkt, ohne GitHub Actions und ohne Windows.
+
+### Voraussetzungen
+Debian, Ubuntu oder Raspberry Pi OS mit systemd und Internet für die Installation. OpenWrt und andere Paketverwaltungen werden nicht unterstützt.
+
+### Installieren
 ```sh
-unzip NAS-Dashboard-MK1-v4.0.0.zip
+unzip NAS-Dashboard-MK1-v4.1.0.zip
 cd NAS-Dashboard-MK1
 sudo sh install.sh
 ```
 Das Skript installiert Samba und die Zusatzpakete, fragt nach dem Verwaltungskennwort und startet den Dienst. Danach im Browser `http://IP-des-NAS:8120` öffnen.
 
-## Einrichten
+### Einrichten
 1. Unter **Übersicht** ein USB-Laufwerk **einbinden** (falls nicht schon eingebunden; es wird nichts formatiert).
 2. Unter **Benutzer** Konten anlegen.
 3. Unter **Freigaben** einen Ordner wählen und die Rechte vergeben.
 
 Auf dem Systemlaufwerk sind nur Ordner unter `/srv`, `/mnt`, `/media`, `/data` und in Benutzerordnern unter `/home` erlaubt.
 
-## Verbinden
+## Verbinden (beide Systeme)
 | Gerät | Weg |
 |---|---|
 | Windows | `\\NASNAME\Freigabe` |
@@ -35,16 +48,16 @@ Auf dem Systemlaufwerk sind nur Ordner unter `/srv`, `/mnt`, `/media`, `/data` u
 
 Web-App auf dem iPad: Seite in Safari öffnen → Teilen → **Zum Home-Bildschirm**.
 
-## Benutzer
+### Benutzer
 Benutzer verwaltest du nur auf der Webseite. Im Hintergrund gehört zu jedem ein Linux-Konto ohne Anmeldemöglichkeit (Gruppe `nas-benutzer`), das nur für Samba da ist – so wie bei NAS-Geräten.
 
-## Was am System geändert wird
+### Was am System geändert wird
 - Eine `include`-Zeile in `/etc/samba/smb.conf`; Freigaben stehen in `/etc/samba/nas-dashboard.conf`
 - Die Standard-Freigabe `[homes]` wird abgeschaltet, SMB1 ist gesperrt
 - Freigegebene Ordner bekommen Dateirechte für das Konto `nas-daten`
 - Daten des Programms: `/etc/nas-dashboard`
 
-## Befehle
+### Befehle
 | Zweck | Befehl |
 |---|---|
 | Aktualisieren | neue ZIP entpacken, `sudo sh install.sh` |

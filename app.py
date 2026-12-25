@@ -5,36 +5,43 @@ import argparse
 import contextlib
 import getpass
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 from nas import APP_NAME, APP_VERSION
 from nas.fehler import NasFehler
 from nas.kern import Nas
-from nas.system import Linux, Nachbildung
+from nas.linux import Linux
+from nas.nachbildung import Nachbildung
 from nas.web import TYPEN, Server, lan_ip
+from nas.windows_system import Windows
 
 PORT = 8120
 TAKT = 5  # Sekunden zwischen zwei Abgleichen (An-/Abstecken von Laufwerken)
 
 
-PROGRAMM = Path(__file__).resolve().parent
-DATEN = "/etc/nas-dashboard"
+DATEN = "/etc/nas-dashboard"  # Linux; unter Windows: Ordner "daten" neben der exe
+# Mitgelieferte Dateien (in der exe entpackt) und Ordner, in dem das Programm liegt
+PROGRAMM = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+PROGRAMMORDNER = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
 def demo_fuellen(nas):
     for name in ("anna", "ben", "medien"):
         nas.benutzer_neu(name, "demo-kennwort")
     nas.benutzer_aktiv("ben", False)
-    nas.freigabe_speichern("Familie", "5e6f-daten", "Familie",
+    daten, archiv = ("5E6F7081", "92A3B4C5") if nas.windows else ("5e6f-daten", "92a3-archiv")
+    nas.freigabe_speichern("Familie", daten, "Familie",
                            {"anna": "schreiben", "ben": "schreiben", "medien": "lesen"}, neu=True)
-    nas.freigabe_speichern("Filme", "5e6f-daten", "Medien/Filme",
+    nas.freigabe_speichern("Filme", daten, "Medien/Filme",
                            {"anna": "schreiben", "medien": "lesen"}, neu=True)
-    nas.freigabe_speichern("Archiv", "92a3-archiv", "Archiv", {"anna": "lesen"}, neu=True)
+    nas.freigabe_speichern("Archiv", archiv, "Archiv", {"anna": "lesen"}, neu=True)
     nas.system.sitzungen = [{"benutzer": "anna", "rechner": "192.168.200.23", "dateien": 3}]
     nas.admin_setzen("demo-kennwort")
 
@@ -64,6 +71,9 @@ def selbsttest():
         finally:
             server.shutdown()
             server.server_close()
+    if os.name == "nt":
+        from nas.mdns import Bonjour
+        Bonjour("NAS-Selbsttest", "127.0.0.1", ["127.0.0.1"]).ende()
     print(f"Selbsttest bestanden: {APP_NAME} v{APP_VERSION}")
     return 0
 
@@ -76,7 +86,7 @@ def nas_oeffnen(ordner):
     ordner.chmod(0o700)
     system = Linux(ordner)
     system.vorbereiten()
-    return Nas(system, ordner, PROGRAMM)
+    return Nas(system, ordner, PROGRAMMORDNER)
 
 
 def kennwort_setzen(ordner):
@@ -146,13 +156,94 @@ def samba_test():
     return 0
 
 
+def windows_test():
+    """Echter SMB-Test auf dem Build-Server: Konten, Freigabe, Rechte, Aufraeumen."""
+    import secrets
+    import shutil
+    if not os.environ.get("CI"):
+        print("Nur fuer den Build-Server gedacht.")
+        return 1
+    system = Windows()
+    system.vorbereiten()
+    kennwort = "Nt!7" + secrets.token_urlsafe(12)
+    schreiber, leser, freigabe = "nastest_s", "nastest_l", "Nas Test"
+    unc = rf"\\127.0.0.1\{freigabe}"
+
+    def net(*a):
+        return subprocess.run(["net", *a], capture_output=True).returncode
+
+    def anmelden(name):
+        return net("use", unc, kennwort, f"/user:{os.environ['COMPUTERNAME']}\\{name}")
+
+    with tempfile.TemporaryDirectory() as daten:
+        platte = next(p for p in system.laufwerke() if p["system"])
+        nas = Nas(system, daten, PROGRAMMORDNER)
+        ordner = f"NAS-Test/{secrets.token_hex(4)}"
+        try:
+            nas.benutzer_neu(schreiber, kennwort)
+            nas.benutzer_neu(leser, kennwort)
+            nas.freigabe_speichern(freigabe, platte["id"], ordner,
+                                   {schreiber: "schreiben", leser: "lesen"}, neu=True)
+            stand = nas.uebersicht()
+            assert stand["freigaben"][0]["aktiv"], stand["freigaben"]
+            ist = next(f for f in system.status()["freigaben"] if f["name"] == freigabe)
+            assert ist["rechte"] == {schreiber: "schreiben", leser: "lesen"}, ist
+            nas.abgleich()
+            assert not nas.meldungen, nas.meldungen
+            print("Konten und Freigabe angelegt")
+
+            assert anmelden(schreiber) == 0, "Anmeldung Schreiber"
+            Path(unc, "probe.txt").write_text("ok", encoding="ascii")
+            net("use", unc, "/delete", "/y")
+            print("Schreiben ueber SMB: ok")
+
+            assert anmelden(leser) == 0, "Anmeldung Leser"
+            assert Path(unc, "probe.txt").read_text(encoding="ascii") == "ok"
+            try:
+                Path(unc, "verboten.txt").write_text("x", encoding="ascii")
+            except OSError:
+                print("Nur-Lesen wird durchgesetzt: ok")
+            else:
+                raise AssertionError("Leser durfte schreiben")
+            net("use", unc, "/delete", "/y")
+
+            nas.benutzer_aktiv(leser, False)
+            assert anmelden(leser) != 0, "gesperrter Benutzer konnte sich anmelden"
+            print("Gesperrter Benutzer wird abgewiesen: ok")
+        finally:
+            net("use", unc, "/delete", "/y")
+            for schritt in (lambda: nas.freigabe_weg(freigabe), lambda: nas.benutzer_weg(schreiber),
+                            lambda: nas.benutzer_weg(leser)):
+                with contextlib.suppress(NasFehler):
+                    schritt()
+            shutil.rmtree(os.path.join(platte["wurzel"], "NAS-Test"), ignore_errors=True)
+    assert not {schreiber, leser} & {b["name"] for b in system.status()["benutzer"]}
+    print("Windows-Test bestanden.")
+    return 0
+
+
+def windows_oeffnen(ordner):
+    import ctypes
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        raise NasFehler("Bitte als Administrator starten.")
+    ordner = Path(ordner) if ordner else PROGRAMMORDNER / "daten"
+    ordner.mkdir(parents=True, exist_ok=True)
+    system = Windows()
+    system.schuetzen(ordner)
+    system.vorbereiten()
+    system.alten_autostart_entfernen()
+    return Nas(system, ordner, PROGRAMMORDNER)
+
+
 def main():
     p = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION}")
     p.add_argument("--port", type=int, default=PORT, help=f"Webport (Standard {PORT})")
     p.add_argument("--host", default="0.0.0.0", help="127.0.0.1 = nur auf diesem Rechner erreichbar")
-    p.add_argument("--daten", default=DATEN, help=f"Ordner fuer die Konfiguration (Standard {DATEN})")
+    p.add_argument("--daten", help=f"Ordner fuer die Konfiguration (Linux: {DATEN}, Windows: daten neben der exe)")
     p.add_argument("--demo", action="store_true", help="Beispieldaten, aendert nichts am System")
-    p.add_argument("--kennwort", action="store_true", help="Verwaltungskennwort setzen")
+    p.add_argument("--kennwort", action="store_true", help="Linux: Verwaltungskennwort setzen")
+    p.add_argument("--kein-browser", action="store_true", help="Windows: Browser nicht oeffnen")
+    p.add_argument("--windows-test", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--selbsttest", action="store_true")
     p.add_argument("--samba-test", action="store_true", help="echter SMB-Test (sudo, smbd muss laufen)")
     args = p.parse_args()
@@ -163,17 +254,21 @@ def main():
     try:
         if args.selbsttest:
             return selbsttest()
+        if args.windows_test:
+            return windows_test()
         if args.samba_test:
             return samba_test()
         if args.kennwort:
-            kennwort_setzen(args.daten)
+            kennwort_setzen(args.daten or DATEN)
             return 0
         if args.demo:
             temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
             nas = Nas(Nachbildung(temp.name), temp.name, os.path.join(temp.name, "programm"))
             demo_fuellen(nas)
+        elif os.name == "nt":
+            nas = windows_oeffnen(args.daten)
         else:
-            nas = nas_oeffnen(args.daten)
+            nas = nas_oeffnen(args.daten or DATEN)
         try:
             server = Server((args.host, args.port), nas, PROGRAMM / "web")
         except OSError:
@@ -181,12 +276,15 @@ def main():
                             f"Anderer Port: --port {args.port + 1}") from None
     except (NasFehler, OSError) as exc:
         print(f"\n[FEHLER] {exc}\n")
+        if getattr(sys, "frozen", False):
+            with contextlib.suppress(EOFError, KeyboardInterrupt):
+                input("Eingabetaste zum Schließen …")
         return 1
 
     ende = threading.Event()
 
     def waechter():
-        laufwerke, zuletzt = None, 0
+        laufwerke, zuletzt, bonjour = None, 0, None
         while True:
             try:
                 jetzt = [(p["wurzel"], p["id"]) for p in nas.system.laufwerke()] \
@@ -197,7 +295,19 @@ def main():
                     nas.abgleich()
             except (NasFehler, OSError) as exc:
                 print(f"[Abgleich] {exc}")
+            if os.name == "nt" and not args.demo:  # Linux: Anzeige uebernimmt Avahi
+                try:
+                    from nas.mdns import Bonjour
+                    ip = lan_ip()
+                    if ip != "127.0.0.1" and (bonjour is None or bonjour.ip != ip):
+                        if bonjour:
+                            bonjour.ende()
+                        bonjour = Bonjour(socket.gethostname(), ip)
+                except Exception as exc:  # Bonjour ist nur Komfort, SMB laeuft auch ohne
+                    print(f"[Bonjour] {exc}")
             if ende.wait(TAKT):
+                if bonjour:
+                    bonjour.ende()
                 return
 
     faden = threading.Thread(target=waechter, daemon=True)
@@ -209,6 +319,8 @@ def main():
     if args.demo:
         print("  Demo-Kennwort:  demo-kennwort")
     print("  Beenden mit Strg+C (Freigaben bleiben bestehen)\n")
+    if os.name == "nt" and not args.kein_browser:
+        threading.Timer(0.8, webbrowser.open, (adresse,)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
