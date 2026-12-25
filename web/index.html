@@ -5,13 +5,19 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b0e11">
 <title>NAS-Dashboard-MK1</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="NAS">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <div class="brand">
-    <div class="logo"><i></i></div>
+    <img class="marke" src="logo.svg" alt="">
     <div><h1>NAS-Dashboard</h1><div class="sub" id="version">MK1</div></div>
   </div>
   <nav id="nav" hidden>
@@ -23,6 +29,7 @@
   <div class="uhr" id="uhr"></div>
 </header>
 <main>
+  <div class="banner" id="banner" hidden></div>
   <p class="msg" id="meldung" role="status"></p>
 
   <section id="anmeldung" class="anmeldung" hidden>
@@ -73,12 +80,13 @@
   <section id="einstellungen" hidden>
     <div class="panel">
       <h2>Netzwerk</h2>
-      <p class="steps">Beim ersten Start fragt die Windows-Firewall nach. Dort den Zugriff für <b>private Netzwerke</b> zulassen.</p>
+      <p class="steps">Aktiviert den Windows-Dateiserver und die Netzwerkerkennung und öffnet die Firewall für SMB, Bonjour und diese Webseite, nur in <b>privaten Netzen</b> und Domänen.</p>
+      <div class="acts"><button class="btn pri" id="netz">Netzwerkzugriff einrichten</button></div>
     </div>
     <div class="panel">
       <h2>Autostart</h2>
-      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden starten</label>
-      <p class="hinweis">Das NAS ist nur erreichbar, solange das Programm läuft.</p>
+      <label class="haken wahl"><input type="checkbox" id="autostart"> Beim Windows-Anmelden mit Adminrechten starten</label>
+      <p class="hinweis">Die Freigaben bleiben auch ohne laufendes Programm erreichbar. Für diese Webseite und umgesteckte Laufwerke muss es laufen. Lege die exe vorher unter <b>C:\Program Files</b> ab.</p>
     </div>
     <form class="panel" id="f-admin">
       <h2>Verwaltungskennwort ändern</h2>

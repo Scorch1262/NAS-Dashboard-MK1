@@ -57,13 +57,13 @@ class Kern(Basis):
     def test_eigene_benutzer(self):
         self.nas.benutzer_neu("anna", "kennwort123")
         for name, kennwort in (("Anna", "kennwort123"), ("a b", "kennwort123"),
-                               ("ben", "kurz"), ("ben", "kennwörter1")):
+                               ("ben", "kurz")):
             with self.assertRaises(NasFehler):
                 self.nas.benutzer_neu(name, kennwort)
         self.neu("A", "a", {"anna": "lesen", "fremd": "schreiben"})
-        self.assertEqual(self.nas.recht("anna", "A"), "lesen")
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
         self.nas.benutzer_aktiv("anna", False)
-        self.assertIsNone(self.nas.recht("anna", "A"))
+        self.assertFalse(self.system.konten["anna"])
         self.nas.benutzer_weg("anna")
         self.assertEqual(self.nas.konfig["freigaben"]["A"]["rechte"], {})
 
@@ -71,18 +71,36 @@ class Kern(Basis):
         self.neu("A", "a")
         platte = self.system.platten.pop(1)
         self.nas.abgleich()
-        self.assertNotIn("A", self.nas.aktiv)
+        self.assertNotIn("A", self.system.freigaben)
         self.system.platten.append(platte)
         self.nas.abgleich()
-        self.assertIn("A", self.nas.aktiv)
+        self.assertIn("A", self.system.freigaben)
+
+    def laden(self, inhalt):
+        Path(self.temp, "config.json").write_text(json.dumps(inhalt), encoding="utf-8")
+        return Nas(self.system, self.temp, os.path.join(self.temp, "programm"))
+
+    def test_uebernahme_aus_version_2(self):
+        nas = self.laden({"version": 2, "admin": "x:y", "benutzer": {"anna": {"digest": "abc", "aktiv": True}},
+                          "freigaben": {"A": {"laufwerk": DATEN, "ordner": "a", "rechte": {"anna": "lesen"}}}})
+        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "a"))
+        nas.abgleich()
+        self.assertNotIn("digest", nas.konfig["benutzer"]["anna"])
+        self.assertFalse(nas.uebersicht()["benutzer"][0]["konto"])
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {})
+        nas.benutzer_kennwort("anna", "kennwort123")
+        self.assertEqual(self.system.freigaben["A"]["rechte"], {"anna": "lesen"})
 
     def test_uebernahme_aus_version_1(self):
-        Path(self.temp, "config.json").write_text(json.dumps({"admin": "x:y", "freigaben": {
-            "Ganz": {"laufwerk": DATEN, "ordner": "", "rechte": {"a": "lesen"}},
-            "Ordner": {"laufwerk": DATEN, "ordner": "NAS\\x", "rechte": {"a": "lesen"}}}}), encoding="utf-8")
-        nas = Nas(self.system, self.temp, os.path.join(self.temp, "programm"))
-        self.assertEqual(list(nas.konfig["freigaben"]), ["Ordner"])
-        self.assertEqual(nas.konfig["freigaben"]["Ordner"]["ordner"], "NAS/x")
+        self.system.konten["anna"] = True
+        self.system.freigaben["Ganz"] = {"pfad": "D:", "rechte": {}}
+        nas = self.laden({"admin": "x:y", "freigaben": {
+            "Ganz": {"laufwerk": DATEN, "ordner": "", "rechte": {}},
+            "Ordner": {"laufwerk": DATEN, "ordner": "NAS\\x", "rechte": {"anna": "lesen"}}}})
+        os.makedirs(os.path.join(self.system.platten[1]["wurzel"], "NAS", "x"))
+        nas.abgleich()
+        self.assertEqual(list(self.system.freigaben), ["Ordner"])
+        self.assertIn("anna", nas.konfig["benutzer"])
 
 
 class Web(Basis):
@@ -126,8 +144,8 @@ class Web(Basis):
         self.assertEqual(self.ruf("/api/anmelden", {"kennwort": "verwaltung1"}), 429)
 
 
-class Dateien(unittest.TestCase):
-    def test_dateizugriff_und_rechte(self):
+class FertigesProgramm(unittest.TestCase):
+    def test_selbsttest(self):
         self.assertEqual(app.selbsttest(), 0)
 
 

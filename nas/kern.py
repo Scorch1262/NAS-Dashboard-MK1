@@ -1,4 +1,4 @@
-"""Regeln des NAS: eigene Benutzer, Ordner-Freigaben, Konfiguration."""
+"""Regeln des NAS: Benutzer, Ordner-Freigaben, Konfiguration und Abgleich mit Windows."""
 
 import hashlib
 import hmac
@@ -7,7 +7,6 @@ import os
 import re
 import secrets
 import threading
-import time
 from pathlib import Path
 
 from .fehler import NasFehler
@@ -15,7 +14,7 @@ from .fehler import NasFehler
 NAME_BENUTZER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,19}")
 NAME_FREIGABE = re.compile(r"[A-Za-z0-9ÄÖÜäöüß][A-Za-z0-9ÄÖÜäöüß _-]{0,39}")
 RECHTE = ("lesen", "schreiben")
-REALM = "NAS-Dashboard"
+RESERVIERT = {"admin$", "ipc$", "print$", "netlogon", "sysvol", "global", "con", "nul"}
 RUNDEN = 300_000
 # Auf dem Windows-Laufwerk gesperrt (klein geschrieben)
 GESPERRT = {"windows", "program files", "program files (x86)", "programdata", "recovery", "boot"}
@@ -34,11 +33,6 @@ def kennwort_passt(kennwort, gespeichert):
     except ValueError:
         return False
     return hmac.compare_digest(kennwort_hash(kennwort, salz), gespeichert)
-
-
-def digest_hash(name, kennwort):
-    """Von der HTTP-Digest-Anmeldung vorgegeben (MD5) - Windows kann nichts anderes."""
-    return hashlib.md5(f"{name}:{REALM}:{kennwort}".encode()).hexdigest()
 
 
 def text(wert, feld, maximal=260):
@@ -80,28 +74,31 @@ class Nas:
         self.programmordner = os.path.realpath(programmordner)
         self.datei = Path(ordner) / "config.json"
         self.sperre = threading.RLock()
-        self.konfig = {"version": 2, "admin": "", "benutzer": {}, "freigaben": {}}
-        self.aktiv = {}       # Freigabe -> (Pfad, Laufwerkswurzel, Kennung)
-        self.meldungen = {}   # Freigabe -> Grund, warum sie nicht aktiv ist
-        self.sitzungen = {}   # (Benutzer, Adresse) -> letzter Zugriff
-        self.geaendert = lambda: None  # setzt der Dateiserver
+        self.konfig = {"version": 3, "admin": "", "benutzer": {}, "freigaben": {}, "entfernen": []}
+        self.meldungen = {}  # Freigabe -> Grund, warum sie nicht aktiv ist
         if self.datei.is_file():
             try:
                 alt = json.loads(self.datei.read_text(encoding="utf-8"))
-                if alt.get("version") != 2:
-                    alt = self._aus_version_1(alt)
-                self.konfig.update(alt)
+                self.konfig.update(self._uebernehmen(alt))
             except (ValueError, OSError, AttributeError, KeyError) as exc:
                 raise NasFehler(f"{self.datei} ist nicht lesbar: {exc}") from None
-        self.abgleich()
 
     @staticmethod
-    def _aus_version_1(alt):
-        """v1 nutzte Windows-Konten: nur Kennwort und Ordner-Freigaben bleiben."""
-        freigaben = {
-            n: {"laufwerk": f["laufwerk"], "ordner": f["ordner"].replace("\\", "/"), "rechte": {}}
-            for n, f in alt.get("freigaben", {}).items() if f["ordner"]}
-        return {"version": 2, "admin": alt.get("admin", ""), "benutzer": {}, "freigaben": freigaben}
+    def _uebernehmen(alt):
+        """Aeltere Versionen: v1 (Windows-Konten) und v2 (WebDAV-Benutzer)."""
+        version = alt.get("version", 1)
+        if version == 3:
+            return alt
+        freigaben, entfernen = {}, []
+        for n, f in alt.get("freigaben", {}).items():
+            ordner = f["ordner"].replace("\\", "/")
+            if ordner:
+                freigaben[n] = {"laufwerk": f["laufwerk"], "ordner": ordner, "rechte": f["rechte"]}
+            else:
+                entfernen.append(n)  # ganze Laufwerke sind nicht mehr erlaubt
+        benutzer = {n: {"aktiv": b["aktiv"]} for n, b in alt.get("benutzer", {}).items()}
+        return {"version": 3, "admin": alt.get("admin", ""), "benutzer": benutzer,
+                "freigaben": freigaben, "entfernen": entfernen}
 
     def speichern(self):
         neu = self.datei.with_suffix(".neu")
@@ -117,12 +114,12 @@ class Nas:
             self.konfig["admin"] = kennwort_hash(kennwort)
             self.speichern()
 
-    # ----- Benutzer (nur in diesem Programm) -----
+    # ----- Benutzer -----
     @staticmethod
     def _kennwort(kennwort):
         kennwort = text(kennwort, "Kennwort", 127)
-        if len(kennwort) < 8 or not kennwort.isascii():
-            raise NasFehler("Kennwort: mindestens 8 Zeichen, ohne Umlaute und Sonderbuchstaben.")
+        if len(kennwort) < 8:
+            raise NasFehler("Das Kennwort braucht mindestens 8 Zeichen.")
         return kennwort
 
     def _finde(self, name):
@@ -130,46 +127,46 @@ class Nas:
             raise NasFehler("Benutzer unbekannt.")
         return self.konfig["benutzer"][name]
 
+    def _konten(self):
+        return {b["name"]: b["aktiv"] for b in self.system.status()["benutzer"]}
+
     def benutzer_neu(self, name, kennwort):
         name = text(name, "Benutzername", 20)
-        if not NAME_BENUTZER.fullmatch(name):
+        if not NAME_BENUTZER.fullmatch(name) or name.endswith("."):
             raise NasFehler("Benutzername: 1–20 Zeichen (A–Z, 0–9, Punkt, Minus, Unterstrich).")
         kennwort = self._kennwort(kennwort)
         with self.sperre:
             if name.lower() in (n.lower() for n in self.konfig["benutzer"]):
                 raise NasFehler("Diesen Benutzer gibt es bereits.")
-            self.konfig["benutzer"][name] = {"digest": digest_hash(name, kennwort), "aktiv": True}
+            self.system.benutzer_setzen(name, kennwort)
+            self.konfig["benutzer"][name] = {"aktiv": True}
             self.speichern()
 
     def benutzer_kennwort(self, name, kennwort):
         kennwort = self._kennwort(kennwort)
         with self.sperre:
-            self._finde(name)["digest"] = digest_hash(name, kennwort)
-            self.speichern()
+            benutzer = self._finde(name)
+            self.system.benutzer_setzen(name, kennwort)
+            if not benutzer["aktiv"]:
+                self.system.benutzer_aktiv(name, False)
+            self.abgleich()  # neues Konto bekommt seine Rechte
 
     def benutzer_aktiv(self, name, aktiv):
         with self.sperre:
-            self._finde(name)["aktiv"] = bool(aktiv)
+            benutzer = self._finde(name)
+            if name in self._konten():
+                self.system.benutzer_aktiv(name, bool(aktiv))
+            benutzer["aktiv"] = bool(aktiv)
             self.speichern()
 
     def benutzer_weg(self, name):
         with self.sperre:
             self._finde(name)
+            self.system.benutzer_weg(name)
             del self.konfig["benutzer"][name]
             for f in self.konfig["freigaben"].values():
                 f["rechte"].pop(name, None)
             self.speichern()
-
-    def digest(self, name):
-        b = self.konfig["benutzer"].get(name)
-        return b["digest"] if b and b["aktiv"] else None
-
-    def recht(self, name, freigabe):
-        """'lesen', 'schreiben' oder None - wird bei jeder Anfrage neu gefragt."""
-        if self.digest(name) is None:
-            return None
-        f = self.konfig["freigaben"].get(freigabe)
-        return f["rechte"].get(name) if f else None
 
     # ----- Freigaben -----
     def _laufwerk(self, kennung):
@@ -213,18 +210,14 @@ class Nas:
 
     def freigabe_speichern(self, name, kennung, ordner, rechte, neu=False):
         name = text(name, "Name", 40).strip()
-        if not NAME_FREIGABE.fullmatch(name):
+        if not NAME_FREIGABE.fullmatch(name) or name.lower() in RESERVIERT:
             raise NasFehler("Name: 1–40 Zeichen (Buchstaben, Ziffern, Leerzeichen, Minus, Unterstrich).")
         if not isinstance(rechte, dict):
             raise NasFehler("Ungültige Rechte.")
         with self.sperre:
             alle = self.konfig["freigaben"]
             sauber = {n: r for n, r in rechte.items() if n in self.konfig["benutzer"] and r in RECHTE}
-            if not neu:
-                if name not in alle:
-                    raise NasFehler("Freigabe unbekannt.")
-                alle[name]["rechte"] = sauber
-            else:
+            if neu:
                 if name.lower() in (n.lower() for n in alle):
                     raise NasFehler("Diese Freigabe gibt es bereits.")
                 platte = self._laufwerk(text(kennung, "Laufwerk", 16))
@@ -239,54 +232,105 @@ class Nas:
                         raise NasFehler(f"Der Ordner überschneidet sich mit der Freigabe „{anderer}“.")
                 self._pfad(platte, teile)  # vor dem Anlegen pruefen
                 os.makedirs(pfad, exist_ok=True)
-                alle[name] = {"laufwerk": platte["id"], "ordner": "/".join(teile), "rechte": sauber}
+                eintrag = {"laufwerk": platte["id"], "ordner": "/".join(teile), "rechte": sauber}
+            else:
+                if name not in alle:
+                    raise NasFehler("Freigabe unbekannt.")
+                eintrag = {**alle[name], "rechte": sauber}
+                platte = self._laufwerk(eintrag["laufwerk"])
+            self._setzen(name, eintrag, platte, self._konten())
+            alle[name] = eintrag
+            self.meldungen.pop(name, None)
             self.speichern()
-            self.abgleich()
+
+    @staticmethod
+    def _ntfs(platte):
+        return platte["dateisystem"].upper() in ("NTFS", "REFS")
+
+    def _setzen(self, name, f, platte, konten):
+        rechte = {n: r for n, r in f["rechte"].items() if n in konten}
+        self.system.freigabe_setzen(
+            name, self._pfad(platte, ordner_teile(f["ordner"])),
+            sorted(n for n, r in rechte.items() if r == "lesen"),
+            sorted(n for n, r in rechte.items() if r == "schreiben"),
+            self._ntfs(platte))
 
     def freigabe_weg(self, name):
         with self.sperre:
-            if self.konfig["freigaben"].pop(text(name, "Name", 40), None) is None:
+            f = self.konfig["freigaben"].get(text(name, "Name", 40))
+            if f is None:
                 raise NasFehler("Freigabe unbekannt.")
+            platte = next((p for p in self.system.laufwerke() if p["id"] == f["laufwerk"]), None)
+            pfad = os.path.join(platte["wurzel"], *f["ordner"].split("/")) if platte else ""
+            self.system.freigabe_weg(name, pfad, bool(platte) and self._ntfs(platte))
+            del self.konfig["freigaben"][name]
+            self.meldungen.pop(name, None)
             self.speichern()
-            self.abgleich()
 
     def abgleich(self):
-        """Welche Freigaben sind gerade erreichbar? Laufwerke zaehlen nach Kennung."""
+        """Stellt Windows auf den gespeicherten Stand.
+
+        Laufwerke werden an der Datentraeger-Kennung erkannt. Aendert sich der
+        Buchstabe, wandert die Freigabe mit. Fehlt das Laufwerk, wird die Freigabe
+        entfernt, damit nie ein fremder Datentraeger unter dem Namen erscheint.
+        """
         with self.sperre:
             platten = {p["id"]: p for p in self.system.laufwerke()}
-            aktiv, meldungen = {}, {}
+            stand = self.system.status()
+            konten = {b["name"]: b["aktiv"] for b in stand["benutzer"]}
+            aktiv = {f["name"]: f for f in stand["freigaben"]}
+            geaendert = bool(self.konfig["entfernen"])
+
+            for name in self.konfig["entfernen"]:
+                self.system.freigabe_weg(name, "", False)
+            self.konfig["entfernen"] = []
+            for name, an in konten.items():
+                if name not in self.konfig["benutzer"]:  # Konto aus Version 1
+                    self.konfig["benutzer"][name] = {"aktiv": an}
+                    geaendert = True
+                elif self.konfig["benutzer"][name]["aktiv"] != an:
+                    self.system.benutzer_aktiv(name, not an)
+
             for name, f in self.konfig["freigaben"].items():
                 platte = platten.get(f["laufwerk"])
-                if platte is None:
-                    meldungen[name] = "Laufwerk fehlt"
-                    continue
+                ist = aktiv.get(name)
                 try:
+                    if platte is None:
+                        if ist:
+                            self.system.freigabe_weg(name, "", False)
+                        self.meldungen[name] = "Laufwerk fehlt"
+                        continue
                     pfad = self._pfad(platte, ordner_teile(f["ordner"]))
                     if not os.path.isdir(pfad):
+                        if ist:
+                            self.system.freigabe_weg(name, "", False)
                         raise NasFehler("Ordner fehlt")
-                    aktiv[name] = (pfad, platte["wurzel"], platte["id"])
+                    soll = {n: r for n, r in f["rechte"].items() if n in konten}
+                    if not ist or os.path.normcase(ist["pfad"]) != os.path.normcase(pfad) \
+                            or ist["rechte"] != soll:
+                        self._setzen(name, f, platte, konten)
+                    self.meldungen.pop(name, None)
                 except (NasFehler, OSError) as exc:
-                    meldungen[name] = str(exc)
-            neu = aktiv != self.aktiv
-            self.aktiv, self.meldungen = aktiv, meldungen
-        if neu:
-            self.geaendert()
+                    self.meldungen[name] = str(exc)
+            if geaendert:
+                self.speichern()
 
     def uebersicht(self):
-        self.abgleich()
         with self.sperre:
             platten = self.system.laufwerke()
+            stand = self.system.status()
             nach_id = {p["id"]: p for p in platten}
+            aktiv = {f["name"] for f in stand["freigaben"]}
+            konten = {b["name"] for b in stand["benutzer"]}
             freigaben = []
             for name, f in sorted(self.konfig["freigaben"].items(), key=lambda x: x[0].lower()):
                 platte = nach_id.get(f["laufwerk"])
                 anzeige = (platte["kurz"] if platte else "?:") + "\\" + f["ordner"].replace("/", "\\")
-                freigaben.append({"name": name, **f, "anzeige": anzeige, "aktiv": name in self.aktiv,
+                freigaben.append({"name": name, **f, "anzeige": anzeige,
+                                  "aktiv": name in aktiv and bool(platte),
                                   "meldung": self.meldungen.get(name, "")})
-            grenze = time.time() - 300
             return {
                 "laufwerke": platten, "freigaben": freigaben,
-                "benutzer": [{"name": n, "aktiv": b["aktiv"]} for n, b in
+                "benutzer": [{"name": n, "aktiv": b["aktiv"], "konto": n in konten} for n, b in
                              sorted(self.konfig["benutzer"].items(), key=lambda x: x[0].lower())],
-                "sitzungen": [{"benutzer": u, "rechner": ip, "vor": int(time.time() - t)}
-                              for (u, ip), t in list(self.sitzungen.items()) if t > grenze]}
+                "sitzungen": stand["sitzungen"], "netze": stand["netze"]}

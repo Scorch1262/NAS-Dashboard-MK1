@@ -17,7 +17,13 @@ from .kern import kennwort_passt
 
 TYPEN = {"/": ("index.html", "text/html; charset=utf-8"),
          "/style.css": ("style.css", "text/css; charset=utf-8"),
-         "/app.js": ("app.js", "application/javascript; charset=utf-8")}
+         "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+         "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+         "/logo.svg": ("logo.svg", "image/svg+xml"),
+         "/icon-192.png": ("icon-192.png", "image/png"),
+         "/icon-512.png": ("icon-512.png", "image/png"),
+         "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+         "/apple-touch-icon-precomposed.png": ("apple-touch-icon.png", "image/png")}
 KOPF = "X-NAS-Dashboard"  # eigener Kopf gegen Anfragen fremder Webseiten
 SITZUNGSDAUER = 8 * 3600
 MAX_FEHLVERSUCHE, SPERRZEIT = 5, 60
@@ -37,9 +43,8 @@ class Server(ThreadingHTTPServer):
     # Unter Windows wuerde SO_REUSEADDR einen belegten Port still mitbenutzen.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, adresse, nas, web_ordner, dav_port=8121):
+    def __init__(self, adresse, nas, web_ordner):
         self.nas, self.web = nas, Path(web_ordner)
-        self.dav_port = dav_port
         self.sitzungen, self.fehlversuche = {}, {}
         self.sperre = threading.Lock()
         super().__init__(adresse, Handler)
@@ -107,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
                 demo = nas.system.demo
                 daten.update(rechner="NAS-PC" if demo else socket.gethostname(),
                              ip="192.168.200.10" if demo else lan_ip(),
-                             dav_port=self.server.dav_port, autostart=nas.system.autostart())
+                             autostart=nas.system.autostart())
                 return self.antwort(200, daten)
             except (NasFehler, OSError) as exc:
                 return self.antwort(500, {"fehler": str(exc)})
@@ -183,6 +188,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/freigabe/rechte": lambda: nas.freigabe_speichern(
                 d["name"], d["laufwerk"], d["ordner"], d["rechte"]),
             "/api/freigabe/weg": lambda: nas.freigabe_weg(d["name"]),
+            "/api/netzwerk": lambda: nas.system.netzwerk(server.server_address[1]),
             "/api/autostart": lambda: nas.system.autostart(bool(d["an"])),
         }
         if pfad not in aktionen:

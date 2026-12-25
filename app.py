@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -11,14 +12,13 @@ import webbrowser
 from pathlib import Path
 
 from nas import APP_NAME, APP_VERSION
-from nas.dav import Dateiserver
 from nas.fehler import NasFehler
 from nas.kern import Nas
+from nas.mdns import Bonjour
 from nas.system import Nachbildung, Windows
-from nas.web import Server, lan_ip
+from nas.web import TYPEN, Server, lan_ip
 
 PORT = 8120
-DAV_PORT = 8121
 TAKT = 5  # Sekunden zwischen zwei Abgleichen (An-/Abstecken von Laufwerken)
 
 
@@ -40,90 +40,124 @@ def demo_fuellen(nas):
     nas.freigabe_speichern("Filme", "5E6F7081", "Medien/Filme",
                            {"anna": "schreiben", "medien": "lesen"}, neu=True)
     nas.freigabe_speichern("Archiv", "92A3B4C5", "Archiv", {"anna": "lesen"}, neu=True)
-    nas.sitzungen[("anna", "192.168.200.23")] = time.time()
+    nas.system.sitzungen = [{"benutzer": "anna", "rechner": "192.168.200.23", "dateien": 3}]
     nas.admin_setzen("demo-kennwort")
 
 
 def selbsttest():
-    """Prueft die fertige exe mit echtem Dateizugriff ueber HTTP."""
-    import urllib.error
+    """Prueft die fertige exe: Weboberflaeche, Symbole, Schnittstelle und Bonjour."""
+    import json
     import urllib.request
-    from nas.kern import REALM
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as ordner:
         nas = Nas(Nachbildung(ordner), ordner, os.path.join(ordner, "programm"))
         demo_fuellen(nas)
-        web = Server(("127.0.0.1", 0), nas, ressource("web"))
-        threading.Thread(target=web.serve_forever, daemon=True).start()
-        dav = Dateiserver(nas, "127.0.0.1", 0)
-        dav.starten()
-        basis = f"http://127.0.0.1:{dav.port}"
-
-        def ruf(user, methode, pfad, daten=None, kopf=None, kennwort="demo-kennwort"):
-            konten = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-            konten.add_password(None, basis, user, kennwort)
-            oeffner = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(konten))
-            anfrage = urllib.request.Request(basis + pfad, daten, kopf or {}, method=methode)
-            try:
-                with oeffner.open(anfrage, timeout=20) as r:
-                    return r.status, r.read()
-            except urllib.error.HTTPError as e:
-                return e.code, b""
-            except ValueError:  # urllib bricht nach mehrfach 401 so ab
-                return 401, b""
-
+        server = Server(("127.0.0.1", 0), nas, ressource("web"))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        basis = f"http://127.0.0.1:{server.server_address[1]}"
         try:
-            for pfad in ("/", "/style.css", "/app.js", "/api/sitzung"):
-                with urllib.request.urlopen(f"http://127.0.0.1:{web.server_address[1]}{pfad}", timeout=10) as r:
+            for pfad in (*TYPEN, "/api/sitzung"):
+                with urllib.request.urlopen(basis + pfad, timeout=10) as r:
                     assert r.status == 200, pfad
-            assert REALM
-            assert ruf("anna", "PUT", "/Familie/probe.txt", b"hallo")[0] == 201
-            assert ruf("medien", "GET", "/Familie/probe.txt") == (200, b"hallo")
-            assert ruf("medien", "PUT", "/Familie/nein.txt", b"x")[0] == 403
-            assert ruf("medien", "DELETE", "/Familie/probe.txt")[0] == 403
-            assert ruf("medien", "GET", "/Archiv/")[0] == 403
-            assert ruf("ben", "GET", "/Familie/probe.txt")[0] == 401, "gesperrter Benutzer"
-            assert ruf("anna", "GET", "/Familie/probe.txt", kennwort="falsch-falsch")[0] == 401
-            assert ruf("anna", "DELETE", "/Familie/")[0] == 403, "Freigabeordner geschuetzt"
-            assert ruf("anna", "MKCOL", "/Familie/neu")[0] == 201
-            ziel = {"Destination": basis + "/Familie/neu/probe.txt"}
-            assert ruf("anna", "MOVE", "/Familie/probe.txt", kopf=ziel)[0] == 201
-            fremd = {"Destination": basis + "/Filme/probe.txt"}
-            assert ruf("anna", "COPY", "/Familie/neu/probe.txt", kopf=fremd)[0] == 403
-            nas.freigabe_speichern("Neu Ö", "5E6F7081", "Neu", {"anna": "schreiben"}, neu=True)
-            assert ruf("anna", "PUT", "/Neu%20%C3%96/a.txt", b"x")[0] == 201, "neue Freigabe im Betrieb"
-            sperre = (b'<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>'
-                      b'<D:locktype><D:write/></D:locktype></D:lockinfo>')
-            assert ruf("anna", "LOCK", "/Neu%20%C3%96/b.txt", sperre,
-                       {"Content-Type": "text/xml"})[0] in (200, 201), "Dateisperre"
-            nas.freigabe_weg("Neu Ö")
-            assert ruf("anna", "GET", "/Neu%20%C3%96/a.txt")[0] in (403, 404)
-            assert ruf("anna", "LOCK", "/Familie/gesperrt.txt", sperre,
-                       {"Content-Type": "text/xml"})[0] in (200, 201), "Dateisperre nach Umbau"
-            status, liste = ruf("medien", "PROPFIND", "/", kopf={"Depth": "1"})
-            assert status == 207 and b"Familie" in liste and b"Archiv" not in liste
+            anfrage = urllib.request.Request(
+                basis + "/api/anmelden", json.dumps({"kennwort": "demo-kennwort"}).encode(),
+                {"X-NAS-Dashboard": "1"})
+            with urllib.request.urlopen(anfrage, timeout=10) as r:
+                cookie = r.headers["Set-Cookie"].split(";")[0]
+            with urllib.request.urlopen(urllib.request.Request(
+                    basis + "/api/daten", headers={"Cookie": cookie}), timeout=10) as r:
+                assert len(json.load(r)["freigaben"]) == 3
         finally:
-            dav.stoppen()
-            web.shutdown()
-            web.server_close()
+            server.shutdown()
+            server.server_close()
+    Bonjour("NAS-Selbsttest", "127.0.0.1", ["127.0.0.1"]).ende()
     print(f"Selbsttest bestanden: {APP_NAME} v{APP_VERSION}")
+    return 0
+
+
+def windows_test():
+    """Echter SMB-Test auf dem Build-Server: Konten, Freigabe, Rechte, Aufraeumen."""
+    import secrets
+    import shutil
+    import subprocess
+    if not os.environ.get("CI"):
+        print("Nur fuer den Build-Server gedacht.")
+        return 1
+    system = Windows()
+    system.vorbereiten()
+    kennwort = "Nt!7" + secrets.token_urlsafe(12)
+    schreiber, leser, freigabe = "nastest_s", "nastest_l", "Nas Test"
+    unc = rf"\\127.0.0.1\{freigabe}"
+
+    def net(*a):
+        return subprocess.run(["net", *a], capture_output=True).returncode
+
+    def anmelden(name):
+        return net("use", unc, kennwort, f"/user:{os.environ['COMPUTERNAME']}\\{name}")
+
+    with tempfile.TemporaryDirectory() as daten:
+        platte = next(p for p in system.laufwerke() if p["system"])
+        nas = Nas(system, daten, programmordner())
+        ordner = f"NAS-Test/{secrets.token_hex(4)}"
+        try:
+            nas.benutzer_neu(schreiber, kennwort)
+            nas.benutzer_neu(leser, kennwort)
+            nas.freigabe_speichern(freigabe, platte["id"], ordner,
+                                   {schreiber: "schreiben", leser: "lesen"}, neu=True)
+            stand = nas.uebersicht()
+            assert stand["freigaben"][0]["aktiv"], stand["freigaben"]
+            ist = next(f for f in system.status()["freigaben"] if f["name"] == freigabe)
+            assert ist["rechte"] == {schreiber: "schreiben", leser: "lesen"}, ist
+            nas.abgleich()
+            assert not nas.meldungen, nas.meldungen
+            print("Konten und Freigabe angelegt")
+
+            assert anmelden(schreiber) == 0, "Anmeldung Schreiber"
+            Path(unc, "probe.txt").write_text("ok", encoding="ascii")
+            net("use", unc, "/delete", "/y")
+            print("Schreiben ueber SMB: ok")
+
+            assert anmelden(leser) == 0, "Anmeldung Leser"
+            assert Path(unc, "probe.txt").read_text(encoding="ascii") == "ok"
+            try:
+                Path(unc, "verboten.txt").write_text("x", encoding="ascii")
+            except OSError:
+                print("Nur-Lesen wird durchgesetzt: ok")
+            else:
+                raise AssertionError("Leser durfte schreiben")
+            net("use", unc, "/delete", "/y")
+
+            nas.benutzer_aktiv(leser, False)
+            assert anmelden(leser) != 0, "gesperrter Benutzer konnte sich anmelden"
+            print("Gesperrter Benutzer wird abgewiesen: ok")
+        finally:
+            net("use", unc, "/delete", "/y")
+            for schritt in (lambda: nas.freigabe_weg(freigabe), lambda: nas.benutzer_weg(schreiber),
+                            lambda: nas.benutzer_weg(leser)):
+                with contextlib.suppress(NasFehler):
+                    schritt()
+            shutil.rmtree(os.path.join(platte["wurzel"], "NAS-Test"), ignore_errors=True)
+    assert not {schreiber, leser} & {b["name"] for b in system.status()["benutzer"]}
+    print("Windows-Test bestanden.")
     return 0
 
 
 def main():
     p = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION}")
     p.add_argument("--port", type=int, default=PORT, help=f"Webport (Standard {PORT})")
-    p.add_argument("--dateiport", type=int, default=DAV_PORT, help=f"Port fuer die Dateien (Standard {DAV_PORT})")
     p.add_argument("--host", default="0.0.0.0", help="127.0.0.1 = nur auf diesem PC erreichbar")
     p.add_argument("--daten", help="Ordner fuer die Konfiguration (Standard: daten neben dem Programm)")
     p.add_argument("--demo", action="store_true", help="Beispieldaten, aendert nichts am PC")
     p.add_argument("--kein-browser", action="store_true")
     p.add_argument("--selbsttest", action="store_true")
+    p.add_argument("--windows-test", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     for strom in (sys.stdout, sys.stderr):
         if hasattr(strom, "reconfigure"):
             strom.reconfigure(errors="replace")
     if args.selbsttest:
         return selbsttest()
+    if args.windows_test:
+        return windows_test()
 
     temp = None
     try:
@@ -134,16 +168,21 @@ def main():
         else:
             if os.name != "nt":
                 raise NasFehler("Echtbetrieb nur unter Windows. Zum Ansehen: --demo")
+            import ctypes
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                raise NasFehler("Bitte als Administrator starten.")
             ordner = Path(args.daten) if args.daten else programmordner() / "daten"
             ordner.mkdir(parents=True, exist_ok=True)
-            nas = Nas(Windows(), ordner, programmordner())
+            system = Windows()
+            system.schuetzen(ordner)
+            system.vorbereiten()
+            system.alten_autostart_entfernen()
+            nas = Nas(system, ordner, programmordner())
         try:
-            server = Server((args.host, args.port), nas, ressource("web"), args.dateiport)
-            dav = Dateiserver(nas, args.host, args.dateiport)
-            dav.starten()
+            server = Server((args.host, args.port), nas, ressource("web"))
         except OSError:
-            raise NasFehler(f"Port {args.port} oder {args.dateiport} ist belegt. Läuft das Programm schon? "
-                            "Andere Ports: --port und --dateiport") from None
+            raise NasFehler(f"Port {args.port} ist belegt. Läuft das Programm schon? "
+                            f"Anderer Port: --port {args.port + 1}") from None
     except (NasFehler, OSError) as exc:
         print(f"\n[FEHLER] {exc}\n")
         if getattr(sys, "frozen", False):
@@ -154,23 +193,39 @@ def main():
     ende = threading.Event()
 
     def waechter():
+        laufwerke, zuletzt, bonjour = None, 0, None
         while True:
             try:
-                nas.abgleich()
+                jetzt = [(p["wurzel"], p["id"]) for p in nas.system.laufwerke()]
+                # Sofort bei an-/abgesteckten Laufwerken, sonst einmal pro Minute
+                if jetzt != laufwerke or time.monotonic() - zuletzt > 60:
+                    laufwerke, zuletzt = jetzt, time.monotonic()
+                    nas.abgleich()
             except (NasFehler, OSError) as exc:
                 print(f"[Abgleich] {exc}")
+            if not args.demo:
+                try:
+                    ip = lan_ip()
+                    if ip != "127.0.0.1" and (bonjour is None or bonjour.ip != ip):
+                        if bonjour:
+                            bonjour.ende()
+                        bonjour = Bonjour(socket.gethostname(), ip)
+                except Exception as exc:  # Bonjour ist nur Komfort, SMB laeuft auch ohne
+                    print(f"[Bonjour] {exc}")
             if ende.wait(TAKT):
+                if bonjour:
+                    bonjour.ende()
                 return
 
-    threading.Thread(target=waechter, daemon=True).start()
+    faden = threading.Thread(target=waechter, daemon=True)
+    faden.start()
     adresse = f"http://127.0.0.1:{args.port}"
     print(f"\n  {APP_NAME} v{APP_VERSION}{'  (DEMO)' if args.demo else ''}\n  Auf diesem PC:  {adresse}")
     if args.host == "0.0.0.0":
         print(f"  Im Netzwerk:    http://{lan_ip()}:{args.port}")
-        print(f"  Dateien:        http://{lan_ip()}:{args.dateiport}")
     if args.demo:
         print("  Demo-Kennwort:  demo-kennwort")
-    print("  Beenden mit Strg+C (danach ist das NAS nicht erreichbar)\n")
+    print("  Beenden mit Strg+C (Freigaben bleiben bestehen)\n")
     if not args.kein_browser:
         threading.Timer(0.8, webbrowser.open, (adresse,)).start()
     try:
@@ -179,7 +234,7 @@ def main():
         pass
     finally:
         ende.set()
-        dav.stoppen()
+        faden.join(5)
         server.server_close()
         if temp:
             temp.cleanup()

@@ -108,19 +108,21 @@ function zeichneLaufwerke() {
   }));
   $("sitzungen").replaceChildren(...(daten.sitzungen.length
     ? [el("table", {class: "tbl"}, ...daten.sitzungen.map(s => el("tr", {},
-        el("td", {}, s.benutzer), el("td", {}, s.rechner), el("td", {class: "w"}, "vor " + s.vor + " s"))))]
-    : [el("div", {class: "leer"}, "In den letzten 5 Minuten kein Zugriff.")]));
+        el("td", {}, s.benutzer), el("td", {}, s.rechner), el("td", {class: "w"}, s.dateien + " offen"))))]
+    : [el("div", {class: "leer"}, "Gerade ist niemand verbunden.")]));
 }
 
 function zeichneFreigaben() {
   $("freigabeliste").replaceChildren(...daten.freigaben.map(f => {
     const tabelle = el("table", {class: "rechte"});
     rechteTabelle(tabelle, f.rechte);
-    const url = "http://" + daten.ip + ":" + daten.dav_port + "/" + encodeURIComponent(f.name);
     return el("div", {class: "panel"},
       el("div", {class: "kopf"}, el("h2", {}, f.name), el("span", {class: "badge " + (f.aktiv ? "ok" : "warn")}, f.aktiv ? "Aktiv" : f.meldung || "Nicht aktiv")),
       el("div", {class: "klein"}, "Ordner: " + f.anzeige),
-      el("div", {class: "pfad"}, url),
+      el("div", {class: "klein"}, "Windows"),
+      el("div", {class: "pfad"}, "\\\\" + daten.rechner + "\\" + f.name),
+      el("div", {class: "klein"}, "Mac, iPad, iPhone"),
+      el("div", {class: "pfad"}, "smb://" + daten.ip + "/" + encodeURIComponent(f.name)),
       tabelle,
       el("div", {class: "acts"},
         el("button", {class: "btn pri", onclick: () => tun("api/freigabe/rechte",
@@ -136,7 +138,7 @@ function zeichneBenutzer() {
     const zugriff = daten.freigaben.filter(f => f.rechte[b.name]).map(f => el("tr", {},
       el("td", {}, f.name), el("td", {}, f.rechte[b.name] === "lesen" ? "Nur lesen" : "Lesen und schreiben")));
     return el("div", {class: "panel"},
-      el("div", {class: "kopf"}, el("h2", {}, b.name), el("span", {class: "badge " + (b.aktiv ? "ok" : "warn")}, b.aktiv ? "Aktiv" : "Gesperrt")),
+      el("div", {class: "kopf"}, el("h2", {}, b.name), el("span", {class: "badge " + (b.aktiv && b.konto ? "ok" : "warn")}, !b.konto ? "Kennwort neu setzen" : b.aktiv ? "Aktiv" : "Gesperrt")),
       zugriff.length ? el("table", {class: "rechte"}, ...zugriff) : el("div", {class: "leer"}, "Keine Freigaben"),
       el("div", {class: "acts"}, pw, el("button", {class: "btn", onclick: () => tun("api/benutzer/kennwort", {name: b.name, kennwort: pw.value}, "Kennwort geändert.")}, "Kennwort setzen")),
       el("div", {class: "acts"},
@@ -148,6 +150,9 @@ function zeichneBenutzer() {
 /* auchFormulare=false (Zeitgeber): offene Eingaben nicht überschreiben */
 async function laden(auchFormulare) {
   daten = await api("api/daten");
+  const offen = daten.netze.filter(n => n.art === "Public").map(n => n.name);
+  $("banner").hidden = !offen.length;
+  $("banner").textContent = "Das Netzwerk „" + offen.join(", ") + "“ ist als öffentlich eingestuft. Damit andere Geräte zugreifen können, in den Windows-Netzwerkeinstellungen auf „Privat“ stellen (nur im eigenen Netz).";
   $("uhr").textContent = daten.rechner + " · " + daten.ip;
   zeichneLaufwerke();
   if (!auchFormulare) return;
@@ -201,6 +206,7 @@ $("f-admin").addEventListener("submit", async e => {
   if (await tun("api/admin", {alt: $("p-alt").value, neu: $("p-neu").value}, "Kennwort geändert.")) e.target.reset();
 });
 $("abmelden").addEventListener("click", async () => { await api("api/abmelden", {}); melden(""); start(); });
+$("netz").addEventListener("click", () => tun("api/netzwerk", {}, "Netzwerkzugriff eingerichtet."));
 $("autostart").addEventListener("change", e => tun("api/autostart", {an: e.target.checked}, "Autostart gespeichert.")
   .then(ok => { if (!ok) e.target.checked = !e.target.checked; }));
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
